@@ -41,7 +41,7 @@ test('Analytics on Firebase only auto-loads aggregated counts',()=>{
 });
 
 test('snapshot never fetches all Firestore repairs to compute metrics',()=>{
-  const body=between('function SettingsView(', '// --- FEATURES: LEADERBOARD');
+  const body=between('function SettingsView(', 'function ModelSettings(');
   // Main section boundaries vary. All active snapshot code should operate on a loaded archive.
   assert.match(body, /calculateDailyMetrics\(repairArchive\.repairs/);
   assert.doesNotMatch(body,/const data = await service\.getRepairs\(\)/);
