@@ -963,12 +963,8 @@ export default function App() {
           <MobileOperatorLayout>
             <OperatorDashboard />
           </MobileOperatorLayout>
-        ) : view === 'videowall' ? (
-          <VideoWallView />
-        ) : view === 'videowall2' ? (
-          <VideoWallLabView />
-        ) : view === 'videowall3' ? (
-          <VideoWall3View />
+        ) : view === 'videowall' || view === 'videowall2' || view === 'videowall3' ? (
+          <SuspendedVideoWall />
         ) : (
           <div className="flex h-screen bg-gray-50 text-gray-900 dark:bg-slate-900 dark:text-gray-100 font-sans transition-colors">
             <Sidebar masterData={masterData} />
@@ -4889,6 +4885,20 @@ function MobileTicketDetail({ id, onBack }) {
 }
 
 // Missing icons import correction if needed: PlayCircle, PauseCircle
+
+// Hotfix emergenza: nessun caricamento repairs per le VideoWall
+// anche quando l'utente passa a questa view dal menu interno.
+function SuspendedVideoWall() {
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-8 text-center">
+      <div className="max-w-xl">
+        <h1 className="text-3xl font-bold mb-4">VideoWall temporaneamente sospesa</h1>
+        <p>Le richieste Firestore dei monitor sono disattivate per proteggere le quote.</p>
+        <p className="mt-3 text-slate-400">Le funzioni operative del laboratorio rimangono disponibili.</p>
+      </div>
+    </div>
+  );
+}
 
 // --- FEATURES: VIDEOWALL (V5.3) ---
 function VideoWallView() {
