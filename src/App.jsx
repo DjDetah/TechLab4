@@ -27,6 +27,7 @@ import { jsPDF } from "jspdf";
 import { toPng } from "html-to-image";
 import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
+import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -336,6 +337,30 @@ class RepairService {
     })();
     this.repairCountsInFlight=work;
     try{return await work;}finally{this.repairCountsInFlight=null;}
+  }
+
+  // Mobile: each lookup is bounded; no full collection scan, no polling.
+  // This is a limited operational worklist, NOT a complete backlog.
+  async getMobileWorklist(username, email) {
+    if (!this.useFirebase) {
+      const repairs = await this.getRepairs();
+      return mergeMobileWorklist([repairs.filter(r =>
+        mobileIdentities(username, email).includes(r.assignedTo) ||
+        r.status === 'Ingresso' || r.status === 'In Lavorazione'
+      )]).slice(0, MOBILE_PAGE_SIZE);
+    }
+    const ref = collection(db, 'repairs');
+    const queries = [
+      query(ref, where('status', '==', 'Ingresso'), firestoreLimit(MOBILE_PAGE_SIZE)),
+      query(ref, where('status', '==', 'In Lavorazione'), firestoreLimit(MOBILE_PAGE_SIZE)),
+      ...mobileIdentities(username, email).map(identity =>
+        query(ref, where('assignedTo', '==', identity), firestoreLimit(MOBILE_PAGE_SIZE)))
+    ];
+    const groups = await Promise.all(queries.map(async q => {
+      const snapshot = await getDocs(q);
+      return snapshot.docs.map(d => this.repairFromSnapshot(d));
+    }));
+    return mergeMobileWorklist(groups);
   }
 
   async getRepairById(id) {
@@ -4921,103 +4946,106 @@ function MobileHome({ onSelectTicket }) {
   const { user } = useContext(AuthContext);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-
-  useEffect(() => {
-    loadData();
-  }, []);
+  const [searchResult, setSearchResult] = useState(null);
+  const [error, setError] = useState('');
+  const [counts, setCounts] = useState(null);
 
   const loadData = async () => {
     setLoading(true);
-    const all = await service.getRepairs();
-    const relevant = all.filter(r =>
-      r.assignedTo === user.username ||
-      r.assignedTo === user.email ||
-      r.status === 'In Lavorazione' ||
-      r.status === 'Ingresso'
-    ).sort((a, b) => new Date(b.lastUpdate) - new Date(a.lastUpdate));
-    setRepairs(relevant);
-    setLoading(false);
+    setError('');
+    try {
+      const [worklist, totals] = await Promise.all([
+        service.getMobileWorklist(user?.username, user?.email),
+        service.getRepairGlobalCounts()
+      ]);
+      setRepairs(worklist);
+      setCounts(totals);
+    } catch (err) {
+      setError(err?.message || 'Errore caricamento. Nessuna scansione massiva di recupero.');
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const filteredRepairs = repairs.filter(r =>
-    (r.tag || '').toLowerCase().includes(search.toLowerCase()) ||
-    (r.model || '').toLowerCase().includes(search.toLowerCase()) ||
-    (r.serial || '').toLowerCase().includes(search.toLowerCase())
-  );
+  useEffect(() => { loadData(); }, [user?.username, user?.email]);
+
+  const findExact = async () => {
+    const term = search.trim();
+    if (!term) return;
+    setLoading(true);
+    setError('');
+    setSearchResult(null);
+    try {
+      const byId = await service.getRepairById(term);
+      const found = byId ? [byId] : mergeMobileWorklist([
+        await service.getRepairsByTag(term),
+        await service.getRepairsBySerial(term)
+      ]);
+      setSearchResult(found);
+    } catch (err) {
+      setError(err?.message || 'Ricerca fallita. Non viene eseguita una scansione completa.');
+    } finally { setLoading(false); }
+  };
+
+  const visible = searchResult === null ? repairs.filter(r =>
+    [r.tag, r.model, r.serial, r.id].some(field =>
+      String(field || '').toLowerCase().includes(search.trim().toLowerCase()))
+  ) : searchResult;
 
   return (
     <div className="p-4 space-y-6">
-      {/* Search Bar */}
-      <div className="bg-slate-800 p-2 rounded-xl flex items-center gap-2 border border-slate-700 mb-4 sticky top-0 z-10 shadow-md">
+      <div className="bg-slate-800 p-2 rounded-xl flex flex-wrap items-center gap-2 border border-slate-700 shadow-md">
         <Search className="text-slate-400 ml-2" size={20} />
         <input
-          type="text"
-          placeholder="Cerca ID, Modello, Seriale..."
-          className="bg-transparent text-white w-full outline-none placeholder-slate-500"
-          value={search}
-          onChange={e => setSearch(e.target.value)}
+          type="text" placeholder="ID, TAG o seriale esatto..."
+          aria-label="Ricerca lavorazione" className="bg-transparent text-white flex-1 min-w-32 outline-none placeholder-slate-500"
+          value={search} onChange={e => { setSearch(e.target.value); setSearchResult(null); }}
+          onKeyDown={e => { if (e.key === 'Enter') findExact(); }}
         />
-        {search && <button onClick={() => setSearch('')}><X className="text-slate-400" size={18} /></button>}
+        {search && <button onClick={() => { setSearch(''); setSearchResult(null); }} aria-label="Azzera ricerca"><X size={18} /></button>}
+        <button onClick={findExact} disabled={loading || !search.trim()} className="px-3 py-2 rounded-lg bg-indigo-600 text-xs font-bold disabled:opacity-50">Cerca esatto</button>
+        <button onClick={loadData} disabled={loading} className="px-3 py-2 rounded-lg bg-slate-700 text-xs font-bold disabled:opacity-50">Aggiorna</button>
       </div>
-
-      {/* Welcome / Stats Widget (Only show if not searching) */}
-      {!search && (
-        <div className="bg-gradient-to-r from-indigo-600 to-purple-600 rounded-2xl p-5 text-white shadow-lg">
-          <div className="flex justify-between items-start mb-4">
-            <div>
-              <h2 className="text-xl font-bold">Ciao, {user?.displayName?.split(' ')[0] || 'Tecnico'}!</h2>
-              <p className="opacity-80 text-xs">Buon lavoro.</p>
-            </div>
-            <div className="p-2 bg-white/10 rounded-full"><Activity size={20} /></div>
+      <p className="text-xs text-slate-400">Elenco operativo limitato a {MOBILE_PAGE_SIZE} record per stato o assegnazione, senza lettura dell'intero archivio. Il testo filtra soltanto i risultati caricati; «Cerca esatto» interroga ID/TAG/seriale nel database.</p>
+      {error && <div role="alert" className="text-red-300 bg-red-950/30 p-3 rounded-xl">{error}</div>}
+      {!search && counts && (
+        <div className="bg-gradient-to-r from-indigo-600 to-purple-600 rounded-2xl p-5 text-white">
+          <h2 className="font-bold mb-3">Panoramica laboratorio · conteggi globali</h2>
+          <div className="grid grid-cols-2 gap-3">
+            {[
+              ['In lavorazione', counts.processing], ['Ingresso', counts.ingresso],
+              ['Annullati', counts.cancelled], ['Riparati oggi', counts.today]
+            ].map(([label, value]) =>
+              <div key={label} className="bg-black/20 rounded-lg p-3 text-center">
+                <div className="text-xl font-bold">{value}</div>
+                <div className="text-[10px] uppercase">{label}</div>
+              </div>
+            )}
           </div>
-          <div className="flex gap-3">
-            <div className="bg-black/20 rounded-lg p-2 flex-1 text-center backdrop-blur-sm">
-              <div className="text-xl font-bold">{repairs.filter(r => r.status === 'In Lavorazione').length}</div>
-              <div className="text-[10px] uppercase tracking-wider opacity-80">In Corso</div>
-            </div>
-            <div className="bg-black/20 rounded-lg p-2 flex-1 text-center backdrop-blur-sm">
-              <div className="text-xl font-bold">{repairs.filter(r => r.status === 'Ingresso').length}</div>
-              <div className="text-[10px] uppercase tracking-wider opacity-80">Da Fare</div>
-            </div>
-            <div className="bg-black/20 rounded-lg p-2 flex-1 text-center backdrop-blur-sm cursor-pointer hover:bg-black/30 transition-colors" onClick={() => onSelectTicket('FILTER:Annullato')}>
-              <div className="text-xl font-bold">{repairs.filter(r => r.status === 'Annullato').length}</div>
-              <div className="text-[10px] uppercase tracking-wider opacity-80">Annullati</div>
-            </div>
-            <div className="bg-black/20 rounded-lg p-2 flex-1 text-center backdrop-blur-sm cursor-pointer hover:bg-black/30 transition-colors" onClick={() => onSelectTicket('FILTER:Today')}>
-              <div className="text-xl font-bold">{repairs.filter(r => r.dateOut && new Date(r.dateOut).toDateString() === new Date().toDateString()).length}</div>
-              <div className="text-[10px] uppercase tracking-wider opacity-80">Riparati Oggi</div>
-            </div>
-          </div>
+          <p className="text-xs opacity-80 mt-3">Indicatori complessivi, non conteggi dell'elenco limitato.</p>
         </div>
       )}
-
-      {/* Active Jobs List (Excluding Cancelled unless searched) */}
       <div>
-        <h3 className="font-bold text-slate-400 uppercase tracking-widest text-xs mb-3 ml-1">Lavorazioni {search ? 'Filtrate' : 'Attive'}</h3>
+        <h3 className="font-bold text-slate-400 uppercase tracking-widest text-xs mb-3 ml-1">{searchResult ? 'Risultati ricerca esatta' : 'Elenco operativo · risultati limitati'}</h3>
         <div className="space-y-3">
-          {loading ? <div className="text-center p-4 text-slate-500">Caricamento...</div> : filteredRepairs.filter(r => {
-            if (search === 'FILTER:Annullato') return r.status === 'Annullato';
-            if (search === 'FILTER:Today') return r.dateOut && new Date(r.dateOut).toDateString() === new Date().toDateString();
-            return r.status !== 'Annullato' && r.status !== 'Reso' && r.status !== 'Riparato' && r.status !== 'Spedito'; // Default Active View
-          }).map(r => (
-            <div key={r.id} onClick={() => onSelectTicket(r.id)} className="bg-slate-800 rounded-xl p-4 border border-slate-700 shadow-sm active:scale-[0.98] transition-transform cursor-pointer hover:bg-slate-750">
-              <div className="flex justify-between items-start mb-2">
-                <Badge status={r.status} />
-                <span className="text-xs font-mono text-slate-500">{r.tag}</span>
+          {loading ? <div className="text-center p-4 text-slate-500">Caricamento...</div> :
+            visible.filter(r => searchResult || !['Annullato','Reso','Riparato','Spedito'].includes(r.status)).map(r => (
+              <div key={r.id} onClick={() => onSelectTicket(r.id)}
+                className="bg-slate-800 rounded-xl p-4 border border-slate-700 shadow-sm cursor-pointer">
+                <div className="flex justify-between items-center mb-2">
+                  <Badge status={r.status} />
+                  <span className="text-xs font-mono text-slate-500">{r.tag}</span>
+                </div>
+                <h4 className="font-bold text-lg text-white">{r.model}</h4>
+                <p className="text-sm text-slate-400 line-clamp-2">{r.faultDeclared}</p>
+                <div className="flex justify-between text-xs text-slate-500 border-t border-slate-700 pt-3 mt-3">
+                  <span>{formatDateTime(r.dateIn, false)}</span>
+                  <span className="text-indigo-400">Apri →</span>
+                </div>
               </div>
-              <h4 className="font-bold text-lg text-white mb-1">{r.model}</h4>
-              <p className="text-sm text-slate-400 line-clamp-2 mb-3">"{r.faultDeclared}"</p>
-              <div className="flex justify-between items-center text-xs text-slate-500 border-t border-slate-700 pt-3">
-                <div className="flex items-center gap-1"><Clock size={12} /> {formatDateTime(r.dateIn, false)}</div>
-                <div className="flex items-center gap-1 text-indigo-400 font-bold">Apri <ChevronRight size={14} /></div>
-              </div>
-            </div>
-          ))}
-          {filteredRepairs.length === 0 && !loading && (
-            <div className="text-center p-8 text-slate-500 border-2 border-dashed border-slate-700 rounded-xl">
-              <p>{search ? 'Nessun risultato.' : 'Nessuna lavorazione attiva.'}</p>
-            </div>
-          )}
+            ))
+          }
+          {!loading && visible.length === 0 && <p className="text-center text-sm text-slate-400 p-8">Nessun risultato nel perimetro caricato.</p>}
         </div>
       </div>
     </div>
