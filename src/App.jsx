@@ -24,6 +24,7 @@ import { getStorage, ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import Papa from 'papaparse'; // V4.8 Maglaser Import
 import { jsPDF } from "jspdf";
 import { toPng } from "html-to-image";
+import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -202,39 +203,64 @@ class RepairService {
 
   // --- REPAIRS ---
 
+  repairFromSnapshot(snapshot) {
+    const data = snapshot.data();
+    return {
+      id: snapshot.id,
+      ...data,
+      dateIn: dateToStr(data.dateIn),
+      dateStart: dateToStr(data.dateStart),
+      dateOut: dateToStr(data.dateOut),
+      datePartsMissing: dateToStr(data.datePartsMissing),
+      dateResume: dateToStr(data.dateResume),
+      dateRmaReturn: dateToStr(data.dateRmaReturn),
+      rmaInfo: data.rmaInfo ? {
+        ...data.rmaInfo,
+        dateSent: dateToStr(data.rmaInfo.dateSent)
+      } : null
+    };
+  }
+
   async getRepairs() {
+    // Legacy: complete list required by global KPI. Do not use for ID/TAG lookups.
     if (this.useFirebase) {
       const q = query(collection(db, "repairs"), orderBy("dateIn", "desc"));
       const snapshot = await getDocs(q);
-      return snapshot.docs.map(d => {
-        const data = d.data();
-        return {
-          id: d.id,
-          ...data,
-          dateIn: dateToStr(data.dateIn),
-          dateStart: dateToStr(data.dateStart),
-          dateOut: dateToStr(data.dateOut),
-          datePartsMissing: dateToStr(data.datePartsMissing),
-          dateResume: dateToStr(data.dateResume),
-          dateRmaReturn: dateToStr(data.dateRmaReturn),
-          rmaInfo: data.rmaInfo ? {
-            ...data.rmaInfo,
-            dateSent: dateToStr(data.rmaInfo.dateSent)
-          } : null
-        };
-      });
+      return snapshot.docs.map(d => this.repairFromSnapshot(d));
     }
     const data = localStorage.getItem(this.CACHE_KEY);
     return data ? JSON.parse(data) : [];
   }
 
   async getRepairById(id) {
+    if (!id) return null;
     if (this.useFirebase) {
-      const repairs = await this.getRepairs();
-      return repairs.find(r => r.id === id);
+      // One document instead of scanning the whole collection.
+      const snapshot = await getDoc(doc(db, "repairs", String(id)));
+      return snapshot.exists() ? this.repairFromSnapshot(snapshot) : null;
     }
     const repairs = await this.getRepairs();
-    return repairs.find(r => r.id === id);
+    return repairs.find(r => r.id === id) || null;
+  }
+
+  async getRepairsByTag(tag) {
+    const normalized = canonicalTag(tag);
+    if (!normalized) return [];
+    if (!this.useFirebase) {
+      return (await this.getRepairs()).filter(r => matchTagCaseInsensitive(r, tag));
+    }
+    // Current and new data use tagNormalized. Legacy records used tag only.
+    // Legacy case variants cover uppercase/lowercase/exact, but a historical
+    // mixed-case tag requires a one-off backfill of tagNormalized for perfect
+    // case-insensitive completeness. Never silently fall back to a full scan.
+    const legacy = legacyTagVariants(tag);
+    const [indexedSnap, legacySnap] = await Promise.all([
+      getDocs(query(collection(db, "repairs"), where("tagNormalized", "==", normalized))),
+      getDocs(query(collection(db, "repairs"), where("tag", "in", legacy)))
+    ]);
+    return uniqueRepairsById([...indexedSnap.docs, ...legacySnap.docs]
+      .map(d => this.repairFromSnapshot(d))
+      .filter(r => matchTagCaseInsensitive(r, tag)));
   }
 
   async addRepair(data) {
@@ -247,8 +273,8 @@ class RepairService {
     if (this.useFirebase) {
       // V5.2 Recidivist Penalty logic
       try {
-        const allRepairs = await this.getRepairs();
-        const prevRepairsForTag = allRepairs.filter(r => r.tag === data.tag && r.dateOut && r.assignedTo);
+        const tagMatches = await this.getRepairsByTag(data.tag);
+        const prevRepairsForTag = tagMatches.filter(r => r.tag === data.tag && r.dateOut && r.assignedTo);
         if (prevRepairsForTag.length > 0) {
           prevRepairsForTag.sort((a, b) => new Date(b.dateOut) - new Date(a.dateOut));
           const lastRepair = prevRepairsForTag[0];
@@ -265,6 +291,7 @@ class RepairService {
 
       const docRef = await addDoc(collection(db, "repairs"), {
         ...newRepair,
+        tagNormalized: canonicalTag(newRepair.tag),
         dateIn: serverTimestamp()
       });
       return { id: docRef.id, ...newRepair };
@@ -312,6 +339,9 @@ class RepairService {
     // Timeline tracking for KPI
     updates.timeline = arrayUnion({ status: newStatus, date: new Date().toISOString() });
 
+    if (Object.prototype.hasOwnProperty.call(extraData, 'tag')) {
+      updates.tagNormalized = canonicalTag(extraData.tag);
+    }
     if (this.useFirebase) {
       await updateDoc(doc(db, "repairs", id), updates);
     }
@@ -645,6 +675,7 @@ class RepairService {
               if (tag && tag !== '-') {
                 const mappedData = {
                   tag: tag,
+                  tagNormalized: canonicalTag(tag),
                   category: (row['Categoria'] || '').trim(),
                   model: (row['Modello'] || '').trim(),
                   serial: (row['Seriale'] || '').trim(),
@@ -3564,6 +3595,8 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
   });
 
   const [duplicateAlert, setDuplicateAlert] = useState(null);
+  const [duplicateCheckError, setDuplicateCheckError] = useState(false);
+  const [confirmedReentryTag, setConfirmedReentryTag] = useState(null);
   const [maglaserData, setMaglaserData] = useState(null); // V4.8 Maglaser Verify
 
   // Derived state for models based on selected category
@@ -3588,13 +3621,21 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
       return;
     }
 
-    // 1. Check for duplicates in active repairs
-    const allRepairs = await service.getRepairs();
-    const existing = allRepairs.filter(r => (r.tag || '').toUpperCase() === tag.toUpperCase());
-
-    if (existing.length > 0) {
-      const sorted = existing.sort((a, b) => new Date(b.dateIn || 0) - new Date(a.dateIn || 0));
-      setDuplicateAlert(sorted[0]);
+    // 1. Indexed TAG lookup; never load thousands of repairs on blur.
+    try {
+      const existing = await service.getRepairsByTag(tag);
+      setDuplicateCheckError(false);
+      if (existing.length > 0 && confirmedReentryTag !== canonicalTag(tag)) {
+        const sorted = existing.sort((a, b) => new Date(b.dateIn || 0) - new Date(a.dateIn || 0));
+        setDuplicateAlert(sorted[0]);
+      } else {
+        setDuplicateAlert(null);
+      }
+    } catch (error) {
+      console.error('Controllo TAG non riuscito:', error);
+      setDuplicateCheckError(true);
+      setDuplicateAlert(null);
+      // Fail closed: disable submit rather than bypassing duplicate checks.
     }
 
     // 2. Check Maglaser Collection (V4.8)
@@ -3615,13 +3656,34 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
 
   const handleDuplicateResolve = (action) => {
     if (action === 'cancel') {
-      setFormData(prev => ({ ...prev, tag: '' })); // Clear Tag
+      setFormData(prev => ({ ...prev, tag: '' }));
+      setConfirmedReentryTag(null);
+    } else {
+      setConfirmedReentryTag(canonicalTag(formData.tag));
     }
-    setDuplicateAlert(null); // Close Modal
+    setDuplicateAlert(null);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (duplicateCheckError) {
+      alert('Verifica TAG non disponibile: il salvataggio e stato sospeso per evitare duplicati. Riprova.');
+      return;
+    }
+    try {
+      // Verify again at save time: blur could have been skipped or still be pending.
+      const matches = await service.getRepairsByTag(formData.tag);
+      if (matches.length && confirmedReentryTag !== canonicalTag(formData.tag)) {
+        matches.sort((a,b)=>new Date(b.dateIn||0)-new Date(a.dateIn||0));
+        setDuplicateAlert(matches[0]);
+        return;
+      }
+    } catch (error) {
+      setDuplicateCheckError(true);
+      console.error('Verifica TAG al salvataggio non riuscita:', error);
+      alert('Salvataggio sospeso: impossibile verificare il TAG. Riprova.');
+      return;
+    }
 
     // V4.1: Auto Assign Removed. Tickets start as Unassigned.
     // const autoAssignee = assignRules[formData.category] || 'Unassigned';
@@ -4784,12 +4846,12 @@ function MobileTicketDetail({ id, onBack }) {
       // Logic to find by TAG if ID failed? 
       // For now assuming ID.
       if (!r) {
-        // Try searching by Tag in all repairs? (Expensive but okay for Mobile fallback)
-        service.getRepairs().then(list => {
-          const match = list.find(l => l.tag === id || l.id === id);
-          setRepair(match);
+        // Targeted TAG fallback; no full repairs scan.
+        service.getRepairsByTag(id).then(list => {
+          const ordered = [...list].sort((a,b)=>new Date(b.dateIn||0)-new Date(a.dateIn||0));
+          setRepair(ordered[0] || null);
           setLoading(false);
-        });
+        }).catch(err => { console.error('Mobile TAG lookup:',err); setLoading(false); });
       } else {
         setRepair(r);
         setLoading(false);
