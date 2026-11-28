@@ -4413,6 +4413,13 @@ function KPIView({ masterData }) {
   const [filters, setFilters] = useState({ status: null, category: null, model: null, dateIn: null, dateOut: null });
   const [raw, setRaw] = useState([]);
   const [selectedRecidivistTag, setSelectedRecidivistTag] = useState(null); // V4.6 Comparison Modal
+  const [fullArchiveLoaded, setFullArchiveLoaded] = useState(!service.useFirebase);
+  const [archiveInfo, setArchiveInfo] = useState(null);
+  const [importError, setImportError] = useState('');
+  const [liveCounts, setLiveCounts] = useState(null);
+  const [liveCountsError, setLiveCountsError] = useState('');
+  const [liveCountsLoading, setLiveCountsLoading] = useState(service.useFirebase);
+
 
   // Toggle Filters Helper
   const toggleFilter = (type, value) => {
@@ -4426,10 +4433,38 @@ function KPIView({ masterData }) {
 
   const clearFilters = () => setFilters({ status: null, category: null, model: null, dateIn: null, dateOut: null });
 
-  // Load Raw Data ONLY
+  // Live Firebase loads only aggregate counts; full analytics require an
+  // explicitly supplied, verified complete archive. Offline local mode unchanged.
   useEffect(() => {
-    service.getRepairs().then(setRaw);
+    let active = true;
+    if (!service.useFirebase) {
+      service.getRepairs().then(rows => { if (active) setRaw(rows); })
+        .catch(err => { if (active) setImportError(err?.message || 'Errore lettura offline'); });
+    } else {
+      service.getRepairGlobalCounts().then(counts => {
+        if (active) setLiveCounts(counts);
+      }).catch(err => {
+        if (active) setLiveCountsError(err?.message || 'Conteggi non disponibili');
+      }).finally(() => { if (active) setLiveCountsLoading(false); });
+    }
+    return () => { active = false; };
   }, []);
+
+  const importCompleteArchive = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setImportError('');
+    try {
+      if (file.size > 30 * 1024 * 1024) throw new Error('Archivio oltre 30 MB.');
+      const archive = parseRepairArchive(await file.text());
+      setRaw(archive.repairs);
+      setArchiveInfo(archive);
+      setFullArchiveLoaded(true);
+      setFilters({status:null,category:null,model:null,dateIn:null,dateOut:null});
+    } catch (err) {
+      setImportError(err?.message || 'Archivio non valido');
+    } finally { event.target.value = ''; }
+  };
 
   // Compute Statistics based on Filters
   const stats = useMemo(() => {
@@ -4677,6 +4712,60 @@ function KPIView({ masterData }) {
     document.body.removeChild(link);
   };
 
+  // No analytics chart or CSV may represent a sample as the full laboratory.
+  if (service.useFirebase && !fullArchiveLoaded) {
+    const groups = [
+      ['Ingresso',liveCounts?.ingresso],['Diagnosi',liveCounts?.diagnosi],
+      ['In Lavorazione',liveCounts?.processing],['Attesa Parti',liveCounts?.parts],
+      ['Staging',liveCounts?.staging],['Riparato',liveCounts?.completed],
+      ['Annullato',liveCounts?.cancelled],['Reso',liveCounts?.returned]
+    ];
+    const listed = groups.reduce((n, [,v]) => n + (Number(v) || 0), 0);
+    return (
+      <div className="space-y-5">
+        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm">
+          <h2 className="text-xl font-bold flex items-center gap-2"><Activity size={20} /> Analytics · modalità senza scansioni massive</h2>
+          <p className="text-sm text-slate-500 mt-2">
+            I conteggi live vengono dagli indici Firestore e non da un campione di lavorazioni.
+            Grafici, tempi medi, categorie, modelli, recidive ed export CSV richiedono un archivio completo JSON
+            ottenuto dall'esportazione manuale Manager nelle Impostazioni. Nessun dato viene letto
+            automaticamente dall'intera raccolta.
+          </p>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <label className="cursor-pointer inline-flex items-center gap-2 bg-indigo-600 text-white rounded-lg px-4 py-2 font-bold">
+              <Upload size={18} /> Carica archivio completo JSON
+              <input className="hidden" type="file" accept=".json,application/json" onChange={importCompleteArchive} />
+            </label>
+            <span className="text-xs text-slate-500">Il file rimane nel browser, non viene ricaricato su Firestore.</span>
+          </div>
+          {importError && <p className="text-sm text-red-600 mt-3" role="alert">{importError}</p>}
+        </div>
+        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm">
+          <h3 className="font-semibold mb-3">Conteggi globali live</h3>
+          {liveCountsLoading && <p>Caricamento aggregazioni…</p>}
+          {liveCountsError && <p className="text-red-600" role="alert">Conteggi non disponibili: {liveCountsError}</p>}
+          {liveCounts && (
+            <>
+              <p className="text-xs text-slate-500 mb-3">Aggiornati alle {new Date(liveCounts.checkedAt).toLocaleString('it-IT')} · cache massima 10 minuti</p>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Archivio totale</p><p className="text-2xl font-bold">{liveCounts.total}</p></div>
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Urgenti</p><p className="text-2xl font-bold">{liveCounts.urgent}</p></div>
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Con data uscita oggi</p><p className="text-2xl font-bold">{liveCounts.today}</p></div>
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Altri stati</p><p className="text-2xl font-bold">{Math.max(0,liveCounts.total-listed)}</p></div>
+                {groups.map(([name,count]) => (
+                  <div key={name} className="border dark:border-slate-700 rounded-lg p-3">
+                    <p className="text-xs text-slate-500">{name}</p>
+                    <p className="text-2xl font-bold">{count}</p>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8', '#82ca9d'];
 
   // Helper Component for Cards
@@ -4716,7 +4805,10 @@ function KPIView({ masterData }) {
   return (
     <div className="space-y-6">
       <div className="flex justify-between items-center bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm">
-        <h2 className="text-xl font-bold flex items-center gap-2"><Activity /> Analytics & Report</h2>
+        <div>
+          <h2 className="text-xl font-bold flex items-center gap-2"><Activity /> Analytics & Report</h2>
+          {archiveInfo && <p className="text-xs text-amber-600 mt-1">Analisi da archivio completo offline · {archiveInfo.recordCount} record · acquisito il {new Date(archiveInfo.generatedAt).toLocaleString('it-IT')}. I valori non sono live.</p>}
+        </div>
         <div className="flex gap-2">
           {activeFilterCount > 0 && (
             <button onClick={clearFilters} className="flex items-center gap-2 px-4 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 font-bold transition-colors">
