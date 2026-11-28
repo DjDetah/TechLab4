@@ -92,7 +92,7 @@ function safeArray(x){return Array.isArray(x)?x:[];}
 function partsStr(arr){return safeArray(arr).map(x=>typeof x==='string'?x:(x.name||x.partName||x.part||x.description||JSON.stringify(x))).join(', ');}
 function buildLookup(){state.tagCounts=new Map();state.tagSerials=new Map();for(const r of state.data){if(!r.tag)continue;const key=r.tag.toUpperCase();state.tagCounts.set(key,(state.tagCounts.get(key)||0)+1);if(!state.tagSerials.has(key))state.tagSerials.set(key,new Set());if(r.serial)state.tagSerials.get(key).add(r.serial.toUpperCase());}}
 function repeated(r){let k=0;for(let i=1;i<r.timeline.length;i++)if(clean(r.timeline[i]?.status)===clean(r.timeline[i-1]?.status))k++;return k;}
-function fileRead(file){E('loading').classList.add('show');E('loading').textContent='Lettura del file Excel in corso: i dati vengono elaborati solo su questo dispositivo…';E('error').classList.remove('show');return new Promise(resolve=>setTimeout(async()=>{try{const result=await importXlsx(file);state.data=result.rows;state.file=file.name;state.snapshot=result.snapshot;state.snapshotSource=result.snapshotSource;state.sourceCount=result.declared||0;state.filter={category:'',status:'',assignee:'',supplier:'',from:'',to:''};state.search='';state.page=0;state.tab='all';buildLookup();setupFilters();render();resolve(true);}catch(err){console.error(err);E('error').textContent='Impossibile leggere il file: '+err.message+' Verifica di usare l’Excel completo TechLab (foglio TECHLAB_...).';E('error').classList.add('show');resolve(false);}finally{E('loading').classList.remove('show');}},35));}
+function fileRead(file){E('loading').classList.add('show');E('loading').textContent='Lettura del file Excel in corso: i dati vengono elaborati solo su questo dispositivo…';E('error').classList.remove('show');return new Promise(resolve=>setTimeout(async()=>{try{const result=await importXlsx(file);state.data=result.rows;state.file=file.name;state.snapshot=result.snapshot;state.snapshotSource=result.snapshotSource;state.sourceCount=result.declared||0;state.filter={category:'',status:'',assignee:'',supplier:'',from:'',to:''};state.search='';state.page=0;state.tab='all';state.bridgeReady=false;buildLookup();setupFilters();render();if(window.parent!==window)window.parent.postMessage({type:'techlab-analytics-imported-excel-v1'},window.location.origin);resolve(true);}catch(err){console.error(err);E('error').textContent='Impossibile leggere il file: '+err.message+' Verifica di usare l’Excel completo TechLab (foglio TECHLAB_...).';E('error').classList.add('show');resolve(false);}finally{E('loading').classList.remove('show');}},35));}
 function parseXML(s){const x=new DOMParser().parseFromString(s,'application/xml');if(x.getElementsByTagName('parsererror').length)throw new Error('Formato XML del file Excel non valido');return x;}
 function xmlElements(node,local){return [...node.getElementsByTagNameNS('*',local)];}
 function textCell(cell,shared){const type=cell.getAttribute('t');const v=xmlElements(cell,'v')[0];if(type==='inlineStr'){return xmlElements(cell,'t').map(e=>e.textContent).join('');}const raw=v?v.textContent:'';if(type==='s')return shared[Number(raw)]??'';if(type==='b')return raw==='1';if(type==='n'||!type)return raw===''?'':Number(raw);return raw;}
@@ -229,47 +229,88 @@ function downloadQuality(list){const header=['ID Firestore','Tag','Categoria','S
 function handleAction(action){const rows=filteredRows();switch(action){case'records':go('records');break;case'records-repaired':state.tab='repaired';go('records');break;case'backlog':go('backlog');break;case'backlog-wait':setField('status','Attesa Parti');go('backlog');break;case'backlog-old':state.tab='over30';go('records');break;case'all-open':state.tab='open';go('records');break;case'export-filtered':downloadFull(recordsForView(rows),'ricerca');break;case'export-full':downloadFull(rows,'lavorazioni');break;case'export-backlog':downloadFull(rows.filter(isOpen),'backlog');break;case'export-quality':downloadQuality(rows);break;case'print':window.print();break;case'reset-filters':clearFilters();break;}}
 function bindEvents(){document.querySelectorAll('[data-icon]').forEach(x=>x.innerHTML=icon(x.dataset.icon));E('uploadBtn').onclick=()=>E('fileInput').click();E('fileInput').onchange=e=>{const file=e.target.files?.[0];if(file)fileRead(file);e.target.value='';};E('nav').addEventListener('click',e=>{const el=e.target.closest('[data-view]');if(el)go(el.dataset.view);});const setOn=(id,k)=>{E(id).addEventListener('change',e=>{state.filter[k]=e.target.value;state.page=0;render();});};[['fCategory','category'],['fStatus','status'],['fAssignee','assignee'],['fSupplier','supplier'],['fFrom','from'],['fTo','to']].forEach(([a,b])=>setOn(a,b));E('resetFilters').onclick=clearFilters;E('detailMask').onclick=closeDetails;E('detailDrawer').addEventListener('click',e=>{if(e.target.closest('[data-close]'))closeDetails();});window.addEventListener('keydown',e=>{if(e.key==='Escape')closeDetails();});E('workspace').addEventListener('click',e=>{const up=e.target.closest('#emptyUpload');if(up){E('fileInput').click();return;}let el=e.target.closest('[data-record]');if(el){details(el.dataset.record);return;}el=e.target.closest('[data-action]');if(el){handleAction(el.dataset.action);return;}el=e.target.closest('[data-issue]');if(el){state.tab='issue:'+el.dataset.issue;go('records');return;}el=e.target.closest('[data-hbar]');if(el){const type=el.dataset.hbar,value=el.dataset.hvalue;if(type==='age'){state.tab='age:'+value;go('records');}else if(['category','status','assignee'].includes(type))setField(type,value);return;}el=e.target.closest('[data-month]');if(el){const [year,month]=el.dataset.month.split('-').map(Number);state.filter.from=el.dataset.month+'-01';state.filter.to=new Date(Date.UTC(year,month,0)).toISOString().slice(0,10);E('fFrom').value=state.filter.from;E('fTo').value=state.filter.to;go('records');return;}el=e.target.closest('[data-tab]');if(el){state.tab=el.dataset.tab;state.page=0;render();return;}el=e.target.closest('[data-page]');if(el){state.page+=el.dataset.page==='next'?1:-1;render();return;}});E('workspace').addEventListener('input',e=>{if(e.target.id!=='recordSearch')return;const p=e.target.selectionStart;state.search=e.target.value;state.page=0;render();const input=E('recordSearch');if(input){input.focus();input.setSelectionRange(p,p);}});const z=E('workspace');z.addEventListener('dragover',e=>{if(e.dataTransfer?.types?.includes('Files')){e.preventDefault();E('dropZone')?.classList.add('dragover');}});z.addEventListener('dragleave',()=>E('dropZone')?.classList.remove('dragover'));z.addEventListener('drop',e=>{e.preventDefault();const file=e.dataTransfer?.files?.[0];if(file?.name.toLowerCase().endsWith('.xlsx'))fileRead(file);else{E('error').textContent='Seleziona un file Excel con estensione .xlsx';E('error').classList.add('show');}});}
 
-// Ponte di sola lettura TechLab4 -> Analytics. I dati non sono salvati né inviati a terzi.
-window.addEventListener('message', event => {
-  if (event.origin !== window.location.origin || event.source !== window.parent) return;
-  if (!event.data || event.data.type !== 'techlab-analytics-records-v1') return;
-  try {
-    const payload = event.data;
-    if (!Array.isArray(payload.records) || payload.records.length > 50000) throw new Error('Numero record non valido');
-    const ids = new Set();
-    const rows = payload.records.map(rec => {
-      if (!rec || typeof rec.id !== 'string' || !rec.id.trim() || ids.has(rec.id)) throw new Error('ID Firestore mancante o ripetuto');
-      ids.add(rec.id);
-      return {
-        id: rec.id, tag:clean(rec.tag), category:clean(rec.category)||'Non indicato',
-        model:clean(rec.model), serial:clean(rec.serial), status:clean(rec.status)||'Non indicato',
-        assignee:clean(rec.assignee), customer:clean(rec.customer), supplier:clean(rec.supplier),
-        fault:clean(rec.fault), notes:clean(rec.notes), techNotes:clean(rec.techNotes),
-        legacyTechnician:clean(rec.legacyTechnician),
-        dateIn:dateValue(rec.dateIn), dateStart:dateValue(rec.dateStart),
-        datePartsMissing:dateValue(rec.datePartsMissing), dateResume:dateValue(rec.dateResume),
-        dateRmaReturn:dateValue(rec.dateRmaReturn), dateOut:dateValue(rec.dateOut),
-        lastUpdate:dateValue(rec.lastUpdate), createdDB:dateValue(rec.createdDB),
-        updatedDB:dateValue(rec.updatedDB), hasPowerSupply:rec.hasPowerSupply,
-        urgent:rec.urgent, usedParts:safeArray(rec.usedParts), missingParts:safeArray(rec.missingParts),
-        rma:rec.rma??null, staging:rec.staging??null,
-        assignments:safeArray(rec.assignments), timeline:safeArray(rec.timeline),
-        logs:safeArray(rec.logs)
-      };
-    });
-    state.data=rows;
-    state.file=payload.label||'TechLab · Firestore (lettura su richiesta)';
-    const dt=payload.snapshot?new Date(payload.snapshot):new Date();
-    if (Number.isNaN(dt.getTime())) throw new Error('Timestamp snapshot non valido');
-    state.snapshot=dt;
-    state.snapshotSource='Lettura Firestore su richiesta · '+dt.toLocaleString('it-IT',{timeZone:'Europe/Rome'});
-    state.sourceCount=rows.length;
+// Ponte di sola lettura TechLab4 -> Analytics.
+function bridgeRepair(rec){
+  if(!rec || typeof rec.id!=='string' || !rec.id.trim())
+    throw new Error('ID Firestore mancante');
+  return {
+    id:rec.id,tag:clean(rec.tag),category:clean(rec.category)||'Non indicato',
+    model:clean(rec.model),serial:clean(rec.serial),status:clean(rec.status)||'Non indicato',
+    assignee:clean(rec.assignee),customer:clean(rec.customer),supplier:clean(rec.supplier),
+    fault:clean(rec.fault),notes:clean(rec.notes),techNotes:clean(rec.techNotes),
+    legacyTechnician:clean(rec.legacyTechnician),
+    dateIn:dateValue(rec.dateIn),dateStart:dateValue(rec.dateStart),
+    datePartsMissing:dateValue(rec.datePartsMissing),dateResume:dateValue(rec.dateResume),
+    dateRmaReturn:dateValue(rec.dateRmaReturn),dateOut:dateValue(rec.dateOut),
+    lastUpdate:dateValue(rec.lastUpdate),createdDB:dateValue(rec.createdDB),
+    updatedDB:dateValue(rec.updatedDB),hasPowerSupply:rec.hasPowerSupply,
+    urgent:rec.urgent,usedParts:safeArray(rec.usedParts),missingParts:safeArray(rec.missingParts),
+    rma:rec.rma??null,staging:rec.staging??null,
+    assignments:safeArray(rec.assignments),timeline:safeArray(rec.timeline),
+    logs:safeArray(rec.logs)
+  };
+}
+function bridgeSnapshot(payload,resetFilters) {
+  state.file=payload.label||'TechLab · Firestore (sincronizzazione)';
+  const dt=payload.snapshot?new Date(payload.snapshot):new Date();
+  if(Number.isNaN(dt.getTime()))throw new Error('Timestamp snapshot non valido');
+  state.snapshot=dt;
+  state.snapshotSource='Aggiornamento Firestore · '+dt.toLocaleString('it-IT',{timeZone:'Europe/Rome'});
+  state.sourceCount=state.data.length;
+  if(resetFilters){
     state.filter={category:'',status:'',assignee:'',supplier:'',from:'',to:''};
     state.search='';state.page=0;state.tab='all';
-    E('error').classList.remove('show');
-    buildLookup();setupFilters();render();
-  } catch (err) {
-    E('error').textContent='Dati TechLab non caricati: '+err.message;
+  }
+  buildLookup();
+  setupFilters();
+  // La sincronizzazione non deve azzerare i filtri selezionati dall'analista.
+  for(const [k,id] of Object.entries({category:'fCategory',status:'fStatus',assignee:'fAssignee',supplier:'fSupplier'})){
+    if(E(id))E(id).value=state.filter[k]||'';
+  }
+  render();
+  E('error').classList.remove('show');
+}
+window.addEventListener('message',event=>{
+  if(event.origin!==window.location.origin || event.source!==window.parent)return;
+  const payload=event.data;
+  if(!payload || !['techlab-analytics-records-v1','techlab-analytics-delta-v1'].includes(payload.type))return;
+  try {
+    if(payload.type==='techlab-analytics-records-v1'){
+      if(!Array.isArray(payload.records) || payload.records.length>50000)
+        throw new Error('Numero record non valido');
+      const ids=new Set();
+      state.data=payload.records.map(rec=>{
+        const parsed=bridgeRepair(rec);
+        if(ids.has(parsed.id))throw new Error('ID Firestore ripetuto: '+parsed.id);
+        ids.add(parsed.id);return parsed;
+      });
+      state.bridgeReady=true;
+      bridgeSnapshot(payload,true);
+    } else {
+      if(!state.bridgeReady){
+        window.parent.postMessage({type:'techlab-analytics-request-full-v1'},window.location.origin);
+        return;
+      }
+      if(!Array.isArray(payload.changes) || payload.changes.length>50000)
+        throw new Error('Delta non valido');
+      const next=new Map(state.data.map(rec=>[rec.id,rec]));
+      for(const change of payload.changes){
+        if(!change || typeof change.id!=='string' ||
+           !['added','modified','removed'].includes(change.type))
+          throw new Error('Operazione delta non valida');
+        if(change.type==='removed')next.delete(change.id);
+        else {
+          const parsed=bridgeRepair(change.record);
+          if(parsed.id!==change.id)throw new Error('ID delta non coerente');
+          next.set(change.id,parsed);
+        }
+      }
+      state.data=[...next.values()];
+      bridgeSnapshot(payload,false);
+    }
+  }catch(err){
+    console.error('Errore bridge Analytics:',err);
+    E('error').textContent='Sincronizzazione TechLab non riuscita: '+err.message;
     E('error').classList.add('show');
   }
 });
