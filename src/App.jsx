@@ -369,6 +369,23 @@ class RepairService {
       .filter(r => matchTagCaseInsensitive(r, tag)));
   }
 
+  async getRepairsBySerial(serial) {
+    const normalized = canonicalTag(serial);
+    if(!normalized)return [];
+    if(!this.useFirebase){
+      return (await this.getRepairs()).filter(r=>canonicalTag(r.serial)===normalized);
+    }
+    const legacy = legacyTagVariants(serial);
+    const ref = collection(db,'repairs');
+    const [indexedSnap,legacySnap]=await Promise.all([
+      getDocs(query(ref,where('serialNormalized','==',normalized))),
+      getDocs(query(ref,where('serial','in',legacy)))
+    ]);
+    return uniqueRepairsById([...indexedSnap.docs,...legacySnap.docs]
+      .map(d=>this.repairFromSnapshot(d))
+      .filter(r=>canonicalTag(r.serial)===normalized));
+  }
+
   async addRepair(data) {
     const newRepair = {
       ...data,
@@ -398,6 +415,7 @@ class RepairService {
       const docRef = await addDoc(collection(db, "repairs"), {
         ...newRepair,
         tagNormalized: canonicalTag(newRepair.tag),
+        serialNormalized: canonicalTag(newRepair.serial),
         dateIn: serverTimestamp()
       });
       return { id: docRef.id, ...newRepair };
@@ -447,6 +465,9 @@ class RepairService {
 
     if (Object.prototype.hasOwnProperty.call(extraData, 'tag')) {
       updates.tagNormalized = canonicalTag(extraData.tag);
+    }
+    if (Object.prototype.hasOwnProperty.call(extraData, 'serial')) {
+      updates.serialNormalized = canonicalTag(extraData.serial);
     }
     if (this.useFirebase) {
       await updateDoc(doc(db, "repairs", id), updates);
@@ -782,6 +803,7 @@ class RepairService {
                 const mappedData = {
                   tag: tag,
                   tagNormalized: canonicalTag(tag),
+                  serialNormalized: canonicalTag((row['Seriale'] || '').trim()),
                   category: (row['Categoria'] || '').trim(),
                   model: (row['Modello'] || '').trim(),
                   serial: (row['Seriale'] || '').trim(),
@@ -3029,6 +3051,11 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
   const [hasNext, setHasNext] = useState(false);
   const [nextCursor, setNextCursor] = useState(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [exactType, setExactType] = useState('tag');
+  const [exactText, setExactText] = useState('');
+  const [exactMatches, setExactMatches] = useState(null);
+  const [exactLoading, setExactLoading] = useState(false);
+  const [exactError, setExactError] = useState('');
 
   // Only dateIn is globally sortable with the initial server query.
   // For TODAY, Firestore sorts by dateOut because it filters dateOut.
@@ -3085,6 +3112,8 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
     setStatusFilter(previous => previous===value ? null : value);
     setPageCursors([null]);
     setFilter('');
+    setExactMatches(null);
+    setExactError('');
     setSortConfig({key:'dateIn',direction:'desc'});
   };
 
@@ -3108,7 +3137,8 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
   const handleSort = (key) => {
     const direction = sortConfig.key===key && sortConfig.direction==='asc'
       ? 'desc' : 'asc';
-    if(key==='dateIn')setPageCursors([null]); // changes global DB query order
+    if(key==='dateIn' || (sortConfig.key==='dateIn' && sortConfig.direction==='asc'))
+      setPageCursors([null]); // reset when server sort direction changes
     setSortConfig({key,direction});
   };
 
@@ -3157,6 +3187,29 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
   const nextPage=()=>{
     if(loading || !hasNext || !nextCursor)return;
     setPageCursors(old=>[...old,nextCursor]);
+  };
+
+  const runExactSearch = async (event) => {
+    event?.preventDefault?.();
+    const term=exactText.trim();
+    if(!term)return;
+    setExactLoading(true);setExactMatches(null);setExactError('');
+    try {
+      let rows;
+      if(exactType==='id') {
+        const match=await service.getRepairById(term);
+        rows=match?[match]:[];
+      }else if(exactType==='serial'){
+        rows=await service.getRepairsBySerial(term);
+      }else{
+        rows=await service.getRepairsByTag(term);
+      }
+      rows.sort((a,b)=>new Date(b.dateIn||0)-new Date(a.dateIn||0));
+      setExactMatches(rows);
+    }catch(err){
+      console.error('Ricerca esatta archivio:',err);
+      setExactError(err?.message || 'Ricerca non riuscita');
+    }finally{setExactLoading(false);}
   };
 
   const downloadFilteredCSV = () => {
@@ -3372,6 +3425,36 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
       {loadError && (
         <div role="alert" className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-lg text-sm">
           {loadError}
+        </div>
+      )}
+      <form onSubmit={runExactSearch} className="bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl p-3 flex gap-3 flex-wrap items-center">
+        <strong className="text-sm text-gray-700 dark:text-gray-200">Ricerca esatta nell'intero archivio</strong>
+        <select value={exactType} onChange={e=>{setExactType(e.target.value);setExactMatches(null);}}
+          className="border rounded-md px-2 py-2 bg-gray-50 dark:bg-slate-900 dark:text-white text-sm">
+          <option value="tag">TAG</option>
+          <option value="serial">Seriale</option>
+          <option value="id">ID lavorazione</option>
+        </select>
+        <input value={exactText} onChange={e=>setExactText(e.target.value)}
+          placeholder="Inserisci il valore esatto (non parziale)"
+          className="flex-1 min-w-[180px] border rounded-md px-3 py-2 bg-gray-50 dark:bg-slate-900 dark:text-white text-sm"/>
+        <button type="submit" disabled={exactLoading || !exactText.trim()}
+          className="bg-indigo-600 text-white px-3 py-2 rounded-md disabled:opacity-40 text-sm">
+          {exactLoading?'Ricerca...':'Cerca archivio'}
+        </button>
+      </form>
+      {exactError && <div role="alert" className="p-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-md">{exactError}</div>}
+      {exactMatches !== null && (
+        <div className="bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 p-3 rounded-lg text-sm">
+          <div className="font-semibold mb-2">Ricerca globale esatta: {exactMatches.length} corrispondenze</div>
+          {exactMatches.length===0 && <p>Nessun risultato esatto. I TAG/seriali storici con maiuscole miste potrebbero richiedere normalizzazione.</p>}
+          {exactMatches.slice(0,100).map(item=>(
+            <button key={item.id} onClick={()=>onSelect(item)} type="button"
+              className="block text-left w-full border-t border-indigo-200 dark:border-indigo-800 p-2 hover:bg-indigo-100 dark:hover:bg-indigo-900/40">
+              <strong>{item.tag || item.id}</strong> · {item.serial || '—'} · {item.model || '—'} · {item.status || '—'}
+            </button>
+          ))}
+          {exactMatches.length>100 && <p>Mostrati i primi 100 risultati; affinare il valore cercato.</p>}
         </div>
       )}
       {/* DATA TABLE */}
