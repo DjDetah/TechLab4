@@ -15,7 +15,8 @@ import QRCode from "react-qr-code";
 import { initializeApp } from "firebase/app";
 import {
   doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, getFirestore,
-  query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment
+  query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment,
+  getCountFromServer, limit as firestoreLimit, startAfter, Timestamp, and, or
 } from "firebase/firestore";
 import {
   getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged
@@ -25,6 +26,7 @@ import Papa from 'papaparse'; // V4.8 Maglaser Import
 import { jsPDF } from "jspdf";
 import { toPng } from "html-to-image";
 import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
+import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -230,6 +232,110 @@ class RepairService {
     }
     const data = localStorage.getItem(this.CACHE_KEY);
     return data ? JSON.parse(data) : [];
+  }
+
+  // Paginazione sul server: mai caricare tutte le repairs per la tabella.
+  // pageSize+1 serve solo a determinare se esiste una pagina successiva.
+  async getRepairPage({ statusFilter = null, cursor = null, pageSize = REPAIR_PAGE_SIZE,
+                        direction = 'desc' } = {}) {
+    const size = normalizedPageSize(pageSize);
+    const plan = repairQueryPlan(statusFilter, direction);
+    if (!this.useFirebase) {
+      const all = await this.getRepairs();
+      let rows = all;
+      if (plan.filter === 'status') rows = rows.filter(r => r.status === plan.status);
+      if (plan.filter === 'urgent') rows = rows.filter(r => Boolean(r.priorityClaim));
+      if (plan.filter === 'today') {
+        const {start,end} = localDayWindow();
+        rows = rows.filter(r => {
+          if(!r.dateOut)return false;
+          const date = new Date(r.dateOut);
+          return date >= start && date < end;
+        });
+      }
+      rows = [...rows].sort((a,b)=>{
+        const d1 = new Date(a[plan.sortField]||0).getTime();
+        const d2 = new Date(b[plan.sortField]||0).getTime();
+        return plan.orderDirection === 'asc' ? d1-d2 : d2-d1;
+      });
+      const offset = cursor?.offset || 0;
+      const page = rows.slice(offset,offset + size);
+      return {rows:page, cursor:{offset:offset+size},hasNext:offset+size<rows.length};
+    }
+
+    const ref = collection(db, 'repairs');
+    const clauses=[];
+    if(plan.filter==='status') clauses.push(where('status','==',plan.status));
+    if(plan.filter==='urgent') clauses.push(where('priorityClaim','==',true));
+    if(plan.filter==='today') {
+      // Some historical records store dateOut as ISO; recent writes use Timestamp.
+      // Cover both types, without downloading the documents to filter in the client.
+      const {start,end}=localDayWindow();
+      clauses.push(or(
+        and(where('dateOut','>=',start.toISOString()),where('dateOut','<',end.toISOString())),
+        and(where('dateOut','>=',Timestamp.fromDate(start)),where('dateOut','<',Timestamp.fromDate(end)))
+      ));
+    }
+    clauses.push(orderBy(plan.sortField,plan.orderDirection));
+    if(cursor) clauses.push(startAfter(cursor));
+    clauses.push(firestoreLimit(size+1));
+    const snapshot = await getDocs(query(ref,...clauses));
+    const documents = snapshot.docs.slice(0,size);
+    return {
+      rows: documents.map(d=>this.repairFromSnapshot(d)),
+      cursor: documents.length ? documents[documents.length-1] : null,
+      hasNext: snapshot.docs.length > size
+    };
+  }
+
+  // KPI globali: aggregate count() su indici Firestore, senza leggere i documenti.
+  // Evitare una query per ogni render: cache 10 minuti nel solo tab.
+  async getRepairGlobalCounts(force=false) {
+    if (!this.useFirebase) {
+      const repairs = await this.getRepairs();
+      const {start,end}=localDayWindow();
+      const countStatus = status => repairs.filter(r=>r.status===status).length;
+      return {
+        total:repairs.length, ingresso:countStatus('Ingresso'),
+        diagnosi:countStatus('Diagnosi'),processing:countStatus('In Lavorazione'),
+        parts:countStatus('Attesa Parti'),completed:countStatus('Riparato'),
+        staging:countStatus('Staging'),cancelled:countStatus('Annullato'),
+        returned:countStatus('Reso'), urgent:repairs.filter(r=>r.priorityClaim).length,
+        today:repairs.filter(r=>r.dateOut&&new Date(r.dateOut)>=start&&new Date(r.dateOut)<end).length,
+        checkedAt:new Date().toISOString()
+      };
+    }
+    if(!force && this.repairCountsCache && Date.now()-this.repairCountsCache.at<600000)
+      return this.repairCountsCache.value;
+    if(this.repairCountsInFlight) return this.repairCountsInFlight;
+
+    const work=(async()=>{
+      const ref=collection(db,'repairs');
+      const byStatus=name=>query(ref,where('status','==',name));
+      const {start,end}=localDayWindow();
+      const todayQuery=query(ref,or(
+        and(where('dateOut','>=',start.toISOString()),where('dateOut','<',end.toISOString())),
+        and(where('dateOut','>=',Timestamp.fromDate(start)),where('dateOut','<',Timestamp.fromDate(end)))
+      ));
+      const specs=[
+        ['total',ref], ['ingresso',byStatus('Ingresso')],
+        ['diagnosi',byStatus('Diagnosi')], ['processing',byStatus('In Lavorazione')],
+        ['parts',byStatus('Attesa Parti')], ['completed',byStatus('Riparato')],
+        ['staging',byStatus('Staging')], ['cancelled',byStatus('Annullato')],
+        ['returned',byStatus('Reso')],
+        ['urgent',query(ref,where('priorityClaim','==',true))],
+        ['today',todayQuery]
+      ];
+      const numbers=await Promise.all(specs.map(async ([key,q])=>{
+        const countSnapshot=await getCountFromServer(q);
+        return [key,countSnapshot.data().count];
+      }));
+      const value={...Object.fromEntries(numbers),checkedAt:new Date().toISOString()};
+      this.repairCountsCache={at:Date.now(),value};
+      return value;
+    })();
+    this.repairCountsInFlight=work;
+    try{return await work;}finally{this.repairCountsInFlight=null;}
   }
 
   async getRepairById(id) {
