@@ -4943,7 +4943,7 @@ function OperatorDashboard() {
 
 function MobileHome({ onSelectTicket }) {
   const [repairs, setRepairs] = useState([]);
-  const { user } = useContext(AuthContext);
+  const { user, profile } = useContext(AuthContext);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [searchResult, setSearchResult] = useState(null);
@@ -4955,7 +4955,7 @@ function MobileHome({ onSelectTicket }) {
     setError('');
     try {
       const [worklist, totals] = await Promise.all([
-        service.getMobileWorklist(user?.username, user?.email),
+        service.getMobileWorklist(profile?.username || user?.username, user?.email),
         service.getRepairGlobalCounts()
       ]);
       setRepairs(worklist);
@@ -4967,7 +4967,7 @@ function MobileHome({ onSelectTicket }) {
     }
   };
 
-  useEffect(() => { loadData(); }, [user?.username, user?.email]);
+  useEffect(() => { loadData(); }, [profile?.username, user?.username, user?.email]);
 
   const findExact = async () => {
     const term = search.trim();
