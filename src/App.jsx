@@ -3018,115 +3018,130 @@ const StatusCard = ({ label, count, variant, icon: Icon, onClick, isActive }) =>
 function OperatorTable({ onAdd, onSelect, slaConfig }) {
   const [repairs, setRepairs] = useState([]);
   const [filter, setFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState(null); // New: Filter by status card
+  const [statusFilter, setStatusFilter] = useState(null);
+  const [sortConfig, setSortConfig] = useState({key:'dateIn', direction:'desc'});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [countError, setCountError] = useState('');
+  const [globalCounts, setGlobalCounts] = useState(null);
+  const [countsLoading, setCountsLoading] = useState(true);
+  const [pageCursors, setPageCursors] = useState([null]);
+  const [hasNext, setHasNext] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
-  const loadData = async () => {
+  // Only dateIn is globally sortable with the initial server query.
+  // For TODAY, Firestore sorts by dateOut because it filters dateOut.
+  const dateDirection = sortConfig.key === 'dateIn' ? sortConfig.direction : 'desc';
+  const pageNumber = pageCursors.length;
+  const activeCursor = pageCursors[pageCursors.length-1];
+
+  useEffect(() => {
+    let active = true;
     setLoading(true);
-    const data = await service.getRepairs();
-    setRepairs(data);
-    setLoading(false);
+    setLoadError('');
+    setRepairs([]);
+    setHasNext(false);
+    setNextCursor(null);
+    service.getRepairPage({
+      statusFilter, cursor:activeCursor,
+      pageSize:REPAIR_PAGE_SIZE, direction:dateDirection
+    }).then(result=>{
+      if(!active)return;
+      setRepairs(result.rows);
+      setHasNext(result.hasNext);
+      setNextCursor(result.cursor);
+    }).catch(err=>{
+      if(!active)return;
+      console.error('Errore caricamento pagina:',err);
+      setLoadError(err?.code === 'failed-precondition'
+        ? 'Indice Firestore richiesto: creare l\'indice indicato nella console. Nessuna scansione integrale alternativa verra\' avviata.'
+        : (err?.message || 'Impossibile caricare la pagina'));
+    }).finally(()=>{if(active)setLoading(false);});
+    return ()=>{active=false;};
+  },[statusFilter,activeCursor,dateDirection,reloadToken]);
+
+  useEffect(()=>{
+    let active=true;
+    setCountsLoading(true);
+    setCountError('');
+    service.getRepairGlobalCounts(reloadToken>0).then(counts=>{
+      if(active)setGlobalCounts(counts);
+    }).catch(err=>{
+      if(!active)return;
+      console.error('Errore conteggi Firestore:',err);
+      setCountError('Conteggi globali temporaneamente non disponibili. Non vengono stimati dalla pagina.');
+      setGlobalCounts(null);
+    }).finally(()=>{if(active)setCountsLoading(false);});
+    return ()=>{active=false;};
+  },[reloadToken]);
+
+  const loadData = () => {
+    setPageCursors([null]);
+    setReloadToken(x=>x+1);
   };
 
-  useEffect(() => { loadData(); }, []);
+  const chooseStatus = value=>{
+    setStatusFilter(previous => previous===value ? null : value);
+    setPageCursors([null]);
+    setFilter('');
+    setSortConfig({key:'dateIn',direction:'desc'});
+  };
 
-  const filtered = repairs.filter(r => {
-    // 1. Status Filter (Card Click)
-    if (statusFilter) {
-      if (statusFilter === 'URGENT') {
-        if (!r.priorityClaim) return false;
-      } else if (statusFilter === 'TODAY') {
-        // Filter for Completed Today
-        if (!r.dateOut || new Date(r.dateOut).toDateString() !== new Date().toDateString()) return false;
-      } else if (Array.isArray(statusFilter)) {
-        if (!statusFilter.includes(r.status)) return false;
-      } else {
-        if (r.status !== statusFilter) return false;
-      }
-    } else {
-      // Default: Hide 'Annullato' and 'Reso' unless explicitly filtered
-      if (r.status === 'Annullato' || r.status === 'Reso') return false;
-    }
-
-    // 2. Search Text
-    const term = filter.toLowerCase();
-    if (!term) return true;
-    return (
-      (r.serial?.toLowerCase() || '').includes(term) ||
-      (r.model?.toLowerCase() || '').includes(term) ||
-      (r.id?.toLowerCase() || '').includes(term) ||
-      (r.tag?.toLowerCase() || '').includes(term) ||
-      (r.category?.toLowerCase() || '').includes(term) ||
-      (r.status?.toLowerCase() || '').includes(term) ||
-      (r.faultDeclared?.toLowerCase() || '').includes(term)
-    );
+  // This is intentionally a page-only search. Full-text global search needs
+  // a separate search index, otherwise it would silently omit matching rows.
+  const filtered=repairs.filter(r=>{
+    const term=filter.toLowerCase().trim();
+    if(!term)return true;
+    return [
+      r.serial,r.model,r.id,r.tag,r.category,r.status,r.faultDeclared,
+      r.assignedTo
+    ].some(value=>String(value||'').toLowerCase().includes(term));
   });
 
-  // KPI Calculations
-  const stats = {
-    total: repairs.length,
-    ingresso: repairs.filter(r => r.status === 'Ingresso').length,
-    diagnosi: repairs.filter(r => r.status === 'Diagnosi').length,
-    processing: repairs.filter(r => r.status === 'In Lavorazione').length,
-    parts: repairs.filter(r => r.status === 'Attesa Parti').length,
-    completed: repairs.filter(r => r.status === 'Riparato').length,
-    staging: repairs.filter(r => r.status === 'Staging').length,
-
-    urgent: repairs.filter(r => r.priorityClaim).length,
-    today: repairs.filter(r => r.dateOut && new Date(r.dateOut).toDateString() === new Date().toDateString()).length,
-    returned: repairs.filter(r => r.status === 'Reso').length,
-    cancelled: repairs.filter(r => r.status === 'Annullato').length
+  const emptyCount={
+    total:'—', ingresso:'—', diagnosi:'—', processing:'—', parts:'—',
+    completed:'—', staging:'—', urgent:'—',today:'—', returned:'—',cancelled:'—'
   };
-
-  const [sortConfig, setSortConfig] = useState({ key: 'dateIn', direction: 'desc' });
+  const stats=globalCounts || emptyCount;
 
   const handleSort = (key) => {
-    let direction = 'asc';
-    if (sortConfig.key === key && sortConfig.direction === 'asc') {
-      direction = 'desc';
-    }
-    setSortConfig({ key, direction });
+    const direction = sortConfig.key===key && sortConfig.direction==='asc'
+      ? 'desc' : 'asc';
+    if(key==='dateIn')setPageCursors([null]); // changes global DB query order
+    setSortConfig({key,direction});
   };
 
-  const sortedRepairs = useMemo(() => {
-    let sortableItems = [...filtered];
-    if (sortConfig.key !== null) {
-      sortableItems.sort((a, b) => {
-        let aValue = a[sortConfig.key] || '';
-        let bValue = b[sortConfig.key] || '';
+  const sortedRepairs = useMemo(()=>{
+    const items=[...filtered];
+    // Firestore has already sorted the page by dateIn/dateOut.
+    // For other fields sorting applies ONLY within the loaded page.
+    if(sortConfig.key==='dateIn')return items;
+    items.sort((a,b)=>{
+      let av=a[sortConfig.key]??'';
+      let bv=b[sortConfig.key]??'';
+      if(typeof av==='string')av=av.toLowerCase();
+      if(typeof bv==='string')bv=bv.toLowerCase();
+      const sign=av<bv?-1:av>bv?1:0;
+      return sortConfig.direction==='asc'?sign:-sign;
+    });
+    return items;
+  },[filtered,sortConfig]);
 
-        // Handle Dates
-        if (sortConfig.key === 'dateIn') {
-          return sortConfig.direction === 'asc'
-            ? new Date(aValue || 0) - new Date(bValue || 0)
-            : new Date(bValue || 0) - new Date(aValue || 0);
-        }
-
-        // Handle Strings (Case Insensitive)
-        if (typeof aValue === 'string') aValue = aValue.toLowerCase();
-        if (typeof bValue === 'string') bValue = bValue.toLowerCase();
-
-        if (aValue < bValue) {
-          return sortConfig.direction === 'asc' ? -1 : 1;
-        }
-        if (aValue > bValue) {
-          return sortConfig.direction === 'asc' ? 1 : -1;
-        }
-        return 0;
-      });
-    }
-    return sortableItems;
-  }, [filtered, sortConfig]);
-
-  const SortIcon = ({ column }) => {
-    if (sortConfig.key !== column) return <MoreVertical size={14} className="opacity-20" />;
-    return sortConfig.direction === 'asc' ? <ArrowUp size={14} className="text-indigo-500" /> : <ArrowDown size={14} className="text-indigo-500" />;
+  const SortIcon=({column})=>{
+    if(sortConfig.key!==column)return <MoreVertical size={14} className="opacity-20" />;
+    return sortConfig.direction==='asc'
+      ? <ArrowUp size={14} className="text-indigo-500" />
+      : <ArrowDown size={14} className="text-indigo-500" />;
   };
 
-  const SortHeader = ({ label, column, className = "" }) => (
+  const SortHeader=({label,column,className=''})=>(
     <th
       className={`p-4 border-b dark:border-slate-700 cursor-pointer hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors select-none group ${className}`}
-      onClick={() => handleSort(column)}
+      onClick={()=>handleSort(column)}
+      title={column==='dateIn'
+        ? 'Ordine globale per data ingresso (nel filtro OGGI: data chiusura)'
+        : 'Ordinamento della pagina corrente, non dell’intero archivio'}
     >
       <div className="flex items-center gap-2">
         {label}
@@ -3134,6 +3149,15 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
       </div>
     </th>
   );
+
+  const previousPage=()=>{
+    if(loading || pageCursors.length===1)return;
+    setPageCursors(old=>old.slice(0,-1));
+  };
+  const nextPage=()=>{
+    if(loading || !hasNext || !nextCursor)return;
+    setPageCursors(old=>[...old,nextCursor]);
+  };
 
   const downloadFilteredCSV = () => {
     if (sortedRepairs.length === 0) return alert('Nessun dato da esportare!');
@@ -3191,7 +3215,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
     const link = document.createElement("a");
     link.setAttribute("href", encodedUri);
     const nowStr = formatDateTime(new Date().toISOString(), true).replace(/[\s/:]/g, '_');
-    link.setAttribute("download", `techlab_dashboard_export_${nowStr}.csv`);
+    link.setAttribute("download", `techlab_dashboard_pagina_${pageNumber}_${nowStr}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -3211,7 +3235,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="blue"
             icon={Package}
             isActive={statusFilter === 'Ingresso'}
-            onClick={() => setStatusFilter(statusFilter === 'Ingresso' ? null : 'Ingresso')}
+            onClick={() => chooseStatus('Ingresso')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3221,7 +3245,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="purple"
             icon={Activity}
             isActive={statusFilter === 'Diagnosi'}
-            onClick={() => setStatusFilter(statusFilter === 'Diagnosi' ? null : 'Diagnosi')}
+            onClick={() => chooseStatus('Diagnosi')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3231,7 +3255,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="indigo" // Changed to indigo/amber to match flow or distinct
             icon={Wrench}
             isActive={statusFilter === 'In Lavorazione'}
-            onClick={() => setStatusFilter(statusFilter === 'In Lavorazione' ? null : 'In Lavorazione')}
+            onClick={() => chooseStatus('In Lavorazione')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3241,7 +3265,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="orange"
             icon={Clock}
             isActive={statusFilter === 'Attesa Parti'}
-            onClick={() => setStatusFilter(statusFilter === 'Attesa Parti' ? null : 'Attesa Parti')}
+            onClick={() => chooseStatus('Attesa Parti')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3251,7 +3275,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="emerald"
             icon={Zap}
             isActive={statusFilter === 'TODAY'}
-            onClick={() => setStatusFilter(statusFilter === 'TODAY' ? null : 'TODAY')}
+            onClick={() => chooseStatus('TODAY')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3261,7 +3285,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="emerald"
             icon={CheckCircle}
             isActive={statusFilter === 'Riparato'}
-            onClick={() => setStatusFilter(statusFilter === 'Riparato' ? null : 'Riparato')}
+            onClick={() => chooseStatus('Riparato')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3271,7 +3295,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="red"
             icon={AlertTriangle}
             isActive={statusFilter === 'URGENT'}
-            onClick={() => setStatusFilter(statusFilter === 'URGENT' ? null : 'URGENT')}
+            onClick={() => chooseStatus('URGENT')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3281,7 +3305,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="cyan"
             icon={LayoutGrid}
             isActive={statusFilter === 'Staging'}
-            onClick={() => setStatusFilter(statusFilter === 'Staging' ? null : 'Staging')}
+            onClick={() => chooseStatus('Staging')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3291,7 +3315,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="red"
             icon={XCircle}
             isActive={statusFilter === 'Annullato'}
-            onClick={() => setStatusFilter(statusFilter === 'Annullato' ? null : 'Annullato')}
+            onClick={() => chooseStatus('Annullato')}
           />
         </div>
         <div className="flex-1 min-w-[100px] max-w-[200px]">
@@ -3301,18 +3325,26 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             variant="gray"
             icon={RotateCcw}
             isActive={statusFilter === 'Reso'}
-            onClick={() => setStatusFilter(statusFilter === 'Reso' ? null : 'Reso')}
+            onClick={() => chooseStatus('Reso')}
           />
         </div>
       </div>
 
+      {/* Esiti globali: non derivano dai documenti della singola pagina. */}
+      <div className="text-xs text-gray-500 dark:text-gray-400 flex flex-wrap gap-2 items-center">
+        <span className="font-semibold text-indigo-700 dark:text-indigo-300">Totale archivio: {stats.total}</span>
+        <span>· conteggi server {countsLoading?'in caricamento':globalCounts?.checkedAt
+          ? new Date(globalCounts.checkedAt).toLocaleTimeString('it-IT'):'non disponibili'}</span>
+        <span>· vista completa (inclusi Reso e Annullato)</span>
+        {countError && <span className="text-red-600">{countError}</span>}
+      </div>
       {/* ACTION BAR */}
       <div className="flex flex-col md:flex-row justify-between items-center gap-4 bg-white dark:bg-slate-800 p-4 rounded-xl border border-gray-200 dark:border-slate-700 shadow-sm">
         <div className="relative max-w-md w-full">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} />
           <input
             type="text"
-            placeholder="Cerca per seriale, modello o ID..."
+            placeholder="Cerca soltanto nella pagina caricata..."
             className="w-full pl-10 pr-4 py-2 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none transition-all dark:text-white"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -3323,7 +3355,7 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             <div className="flex items-center gap-2"><div className={`w-2 h-2 rounded-full ${loading ? 'bg-indigo-500 animate-pulse' : 'bg-green-500'}`} /> Reload</div>
           </button>
           <button onClick={downloadFilteredCSV} className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-emerald-600 text-white rounded-lg shadow-md shadow-emerald-200 dark:shadow-none hover:bg-emerald-700 transition-colors">
-            <Download size={18} /> CSV
+            <Download size={18} /> CSV pagina
           </button>
           <button onClick={onAdd} className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-indigo-600 text-white rounded-lg shadow-md shadow-indigo-200 dark:shadow-none hover:bg-indigo-700 transition-colors">
             <Plus size={18} /> Nuovo Ingresso
@@ -3332,6 +3364,16 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
       </div>
 
 
+      <div className="text-xs text-slate-500 dark:text-slate-400 px-1">
+        {pageLabel({page:pageNumber,shown:repairs.length,hasNext})}.
+        Ricerca testuale, CSV e ordinamenti diversi dalla data si applicano solo a questa pagina.
+        Il filtro per stato, Urgenti e Rip. Oggi viene eseguito sul database.
+      </div>
+      {loadError && (
+        <div role="alert" className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-lg text-sm">
+          {loadError}
+        </div>
+      )}
       {/* DATA TABLE */}
       <div className="flex-1 bg-white dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col">
         <div className="overflow-auto flex-1">
@@ -3388,11 +3430,27 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
               })}
             </tbody>
           </table>
-          {filtered.length === 0 && (
+          {!loading && filtered.length === 0 && (
             <div className="p-10 text-center text-gray-400">
               Nessuna riparazione trovata.
             </div>
           )}
+        </div>
+        <div className="flex items-center justify-between gap-3 flex-wrap px-4 py-3 border-t border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-900/40">
+          <div className="text-xs text-gray-500">
+            {pageLabel({page:pageNumber,shown:repairs.length,hasNext})}
+            {filter && ` · ${sortedRepairs.length} corrispondenze nella pagina`}
+          </div>
+          <div className="flex gap-2">
+            <button disabled={loading || pageNumber===1} onClick={previousPage}
+              className="px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-slate-600 disabled:opacity-40">
+              <ChevronLeft size={16} className="inline"/> Precedente
+            </button>
+            <button disabled={loading || !hasNext} onClick={nextPage}
+              className="px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-slate-600 disabled:opacity-40">
+              Successiva <ChevronRight size={16} className="inline"/>
+            </button>
+          </div>
         </div>
       </div>
     </div>
