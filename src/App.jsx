@@ -16,7 +16,7 @@ import { initializeApp } from "firebase/app";
 import {
   doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, getFirestore,
   query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment,
-  getCountFromServer, limit as firestoreLimit, startAfter, Timestamp, and, or
+  getCountFromServer, limit as firestoreLimit, startAfter, documentId, Timestamp, and, or
 } from "firebase/firestore";
 import {
   getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged
@@ -28,6 +28,7 @@ import { toPng } from "html-to-image";
 import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
+import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, parseRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -217,6 +218,7 @@ class RepairService {
       datePartsMissing: dateToStr(data.datePartsMissing),
       dateResume: dateToStr(data.dateResume),
       dateRmaReturn: dateToStr(data.dateRmaReturn),
+      timeline: Array.isArray(data.timeline) ? data.timeline.map(item => ({ ...item, date: dateToStr(item.date) })) : [],
       rmaInfo: data.rmaInfo ? {
         ...data.rmaInfo,
         dateSent: dateToStr(data.rmaInfo.dateSent)
@@ -225,14 +227,45 @@ class RepairService {
   }
 
   async getRepairs() {
-    // Legacy: complete list required by global KPI. Do not use for ID/TAG lookups.
-    if (this.useFirebase) {
-      const q = query(collection(db, "repairs"), orderBy("dateIn", "desc"));
-      const snapshot = await getDocs(q);
-      return snapshot.docs.map(d => this.repairFromSnapshot(d));
-    }
+    // Fail closed in Firebase. This legacy API caused unbounded reads simply
+    // by opening Analytics, Mobile or a VideoWall. Offline local mode is unchanged.
+    if (this.useFirebase) throw new Error(
+      'Scansione completa Firestore disattivata. Usa le query aggregate, le pagine o l\'export amministrativo esplicito.'
+    );
     const data = localStorage.getItem(this.CACHE_KEY);
     return data ? JSON.parse(data) : [];
+  }
+
+  // The ONLY full repair archive path: manual, capped, counted, cursor-paginated.
+  // Never called from mount effects, polling, or navigation.
+  async exportRepairArchive({ onProgress = () => {}, shouldCancel = () => false } = {}) {
+    if (!this.useFirebase) {
+      const repairs = await this.getRepairs();
+      return createRepairArchive(repairs);
+    }
+    const ref = collection(db, 'repairs');
+    const initial = (await getCountFromServer(ref)).data().count;
+    assertRepairArchiveBudget(initial, REPAIR_ARCHIVE_MAX_DOCUMENTS);
+
+    const repairs = [];
+    let cursor = null;
+    while (repairs.length < initial) {
+      if (shouldCancel()) throw new Error('Esportazione annullata.');
+      const parts = [orderBy(documentId()), firestoreLimit(REPAIR_ARCHIVE_PAGE_SIZE)];
+      if (cursor) parts.push(startAfter(cursor));
+      const page = await getDocs(query(ref, ...parts));
+      if (page.empty) throw new Error('Esportazione non completa: archivio cambiato durante la lettura.');
+      for (const document of page.docs) repairs.push(this.repairFromSnapshot(document));
+      if (repairs.length > initial) throw new Error('Esportazione non consistente: archivio aggiornato durante la lettura.');
+      cursor = page.docs[page.docs.length - 1];
+      onProgress(repairs.length, initial);
+      if (page.size < REPAIR_ARCHIVE_PAGE_SIZE && repairs.length < initial)
+        throw new Error('Esportazione interrotta: pagine insufficienti.');
+    }
+    if (shouldCancel()) throw new Error('Esportazione annullata.');
+    const after = (await getCountFromServer(ref)).data().count;
+    if (after !== initial) throw new Error('Archivio variato durante il download. Ripetere quando stabile.');
+    return createRepairArchive(repairs, initial);
   }
 
   // Paginazione sul server: mai caricare tutte le repairs per la tabella.
@@ -632,16 +665,9 @@ class RepairService {
       localStorage.removeItem(this.CACHE_KEY);
       return;
     }
-    // Batch delete (max 500 per batch)
-    const q = query(collection(db, "repairs"));
-    const snapshot = await getDocs(q);
-    const batch = writeBatch(db);
-
-    snapshot.docs.forEach((doc) => {
-      batch.delete(doc.ref);
-    });
-
-    await batch.commit();
+    // Explicitly disabled: the legacy implementation scanned everything and
+    // attempted to delete >500 docs in one batch. Requires separate migration plan.
+    throw new Error('Reset massivo Firebase sospeso. Eseguire solo una procedura amministrativa validata.');
   }
 
   // --- MAGLASER IMPORT (V4.8) ---
@@ -1515,6 +1541,12 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
   const [localMaster, setLocalMaster] = useState(masterData || INITIAL_SETTINGS);
   const [saved, setSaved] = useState(false);
   const [resetConfirm, setResetConfirm] = useState(false);
+  const [repairArchive, setRepairArchive] = useState(null); // in-memory only; never localStorage
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveProgress, setArchiveProgress] = useState('');
+  const [archiveError, setArchiveError] = useState('');
+  const archiveCancelled = useRef(false);
+
 
   // Helper for list management
   const updateList = (key, newList) => {
@@ -1539,38 +1571,92 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
     setTimeout(() => setSaved(false), 2000);
   };
 
-  const handleSaveSnapshot = async () => {
-    if (!window.confirm("Sei sicuro di voler salvare lo snapshot odierno? Sovrascriverà l'eventuale salvataggio di oggi.")) return;
+  const handleExportRepairArchive = async () => {
+    if (profile?.role !== 'manager' || archiveBusy) return;
+    if (!window.confirm('Esportazione completa: verranno letti una sola volta fino a 6.000 documenti Firestore, in pagine da 200. Questa operazione consuma quota. Procedere?')) return;
+    setArchiveBusy(true);
+    setArchiveError('');
+    setArchiveProgress('Verifica limite e conteggio...');
+    archiveCancelled.current = false;
     try {
-      const data = await service.getRepairs();
+      const archive = await service.exportRepairArchive({
+        onProgress: (done, total) => setArchiveProgress(`${done} / ${total} lavorazioni lette`),
+        shouldCancel: () => archiveCancelled.current
+      });
+      if (archiveCancelled.current) throw new Error('Esportazione annullata.');
+      const payload = JSON.stringify(archive, null, 2);
+      const blob = new Blob([payload], {type: 'application/json;charset=utf-8'});
+      if (blob.size > 30 * 1024 * 1024) throw new Error('File superiore a 30 MB. Richiesto export server dedicato.');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `techlab_archivio_completo_${archive.generatedAt.slice(0,10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setRepairArchive(archive);
+      setArchiveProgress(`Archivio completo: ${archive.recordCount} record, pronto anche per Snapshot.`);
+    } catch (err) {
+      setArchiveError(err?.message || 'Errore esportazione');
+      setArchiveProgress('');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const handleLoadRepairArchive = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setArchiveError('');
+    setRepairArchive(null);
+    try {
+      if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
+      const parsed = parseRepairArchive(await file.text());
+      setRepairArchive(parsed);
+      setArchiveProgress(`Archivio importato: ${parsed.recordCount} lavorazioni, acquisito il ${new Date(parsed.generatedAt).toLocaleString('it-IT')}.`);
+    } catch (err) {
+      setArchiveError(err?.message || 'Errore importazione archivio');
+    } finally { event.target.value = ''; }
+  };
+
+  const handleSaveSnapshot = async () => {
+    if (profile?.role !== 'manager') return;
+    if (!repairArchive) {
+      alert('Per uno snapshot corretto serve un archivio JSON completo esportato e caricato. Nessuna scansione automatica è consentita.');
+      return;
+    }
+    if (archiveAgeMinutes(repairArchive) > 10 ||
+        new Date(repairArchive.generatedAt).toDateString() !== new Date().toDateString()) {
+      alert('Archivio non recente (massimo 10 minuti e acquisizione nel giorno corrente). Riesportare prima di salvare uno snapshot.');
+      return;
+    }
+    if (!window.confirm('Salvare lo snapshot calcolato sull\'archivio completo appena esportato? L\'operazione sovrascrive lo snapshot di oggi.')) return;
+    try {
       const settings = await service.getSettings();
-      // calculateDailyMetrics is exported at the bottom, but we can call it if it's hoisted or we can just fetch it. 
-      // Actually, since calculateDailyMetrics is defined later as a const, it might not be hoisted. 
-      // Let's ensure it works. It's inside a click handler, so it should be fine.
-      const metrics = calculateDailyMetrics(data || [], settings.categoryTargets || {});
-      const dateStr = new Date().toISOString().split('T')[0];
+      const metrics = calculateDailyMetrics(repairArchive.repairs, settings.categoryTargets || {});
+      const now = new Date();
+      const dateStr = [
+        now.getFullYear(), String(now.getMonth()+1).padStart(2,'0'), String(now.getDate()).padStart(2,'0')
+      ].join('-');
       const snapshot = {
         date: dateStr,
         timestamp: Date.now(),
+        source: {kind:'complete-archive', recordCount:repairArchive.recordCount, generatedAt:repairArchive.generatedAt},
         metrics: {
-          ingresso: metrics.ingresso,
-          ingressoOggi: metrics.ingressoOggi,
-          inLavorazione: metrics.inLavorazione,
-          attesaParti: metrics.attesaParti,
-          attesaPartiOggi: metrics.attesaPartiOggi,
-          stagingTotal: metrics.stagingTotal,
-          stagingOggi: metrics.stagingOggi,
-          lavorate: metrics.lavorate,
-          completateGlobale: metrics.completateGlobale,
-          backlogGlobale: metrics.backlogGlobale
+          ingresso: metrics.ingresso, ingressoOggi: metrics.ingressoOggi,
+          inLavorazione: metrics.inLavorazione, attesaParti: metrics.attesaParti,
+          attesaPartiOggi: metrics.attesaPartiOggi, stagingTotal: metrics.stagingTotal,
+          stagingOggi: metrics.stagingOggi, lavorate: metrics.lavorate,
+          completateGlobale: metrics.completateGlobale, backlogGlobale: metrics.backlogGlobale
         },
         categoryPerformances: metrics.categoryPerformances
       };
       await service.saveDailySnapshot(snapshot);
-      alert("Snapshot salvato correttamente!");
+      alert('Snapshot salvato dall\'archivio completo. Dati aggiornati fino al momento dell\'esportazione.');
     } catch (err) {
       console.error(err);
-      alert("Errore nel salvataggio dello snapshot.");
+      alert('Errore salvataggio snapshot: ' + (err?.message || 'sconosciuto'));
     }
   };
 
@@ -1650,13 +1736,39 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
           </div>
         )}
 
+        {/* SECTION 0.4: ARCHIVIO COMPLETO MANUALE, SENZA LETTURE AUTOMATICHE */}
+        {profile?.role === 'manager' && (
+          <div className="space-y-3 mb-8 border-t pt-8 dark:border-slate-700">
+            <h3 className="text-lg font-bold flex items-center gap-2"><Download size={19} /> Archivio completo · esportazione controllata</h3>
+            <p className="text-sm text-gray-600 dark:text-slate-300">
+              Solo su comando esplicito: conteggio preventivo, pagine da 200 record, massimo 6.000 lavorazioni,
+              verifica finale. L'operazione consuma letture Firestore; non viene eseguita all'apertura della pagina.
+              Scarica un JSON completo per Analytics e Snapshot. Evita di condividerlo: può contenere informazioni riservate.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" disabled={archiveBusy} onClick={handleExportRepairArchive}
+                className="btn bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white">
+                <Download size={18} /> Esporta JSON completo
+              </button>
+              {archiveBusy && <button type="button" onClick={() => { archiveCancelled.current = true; }}
+                className="btn bg-amber-100 text-amber-800">Interrompi dopo questa pagina</button>}
+              <label className="btn bg-slate-100 dark:bg-slate-700 cursor-pointer">
+                <Upload size={18} /> Carica archivio JSON esistente
+                <input type="file" accept=".json,application/json" className="hidden" onChange={handleLoadRepairArchive} />
+              </label>
+            </div>
+            {archiveProgress && <p className="text-xs text-slate-500" aria-live="polite">{archiveProgress}</p>}
+            {archiveError && <p className="text-sm text-red-600" role="alert">{archiveError}</p>}
+          </div>
+        )}
+
         {/* SECTION 0.5: SNAPSHOT QUOTIDIANO */}
         {profile?.role === 'manager' && (
           <div className="space-y-4 mb-8 border-t pt-8 dark:border-slate-700">
             <h3 className="text-lg font-bold flex items-center gap-2"><Database className="text-emerald-400" /> Storico e Snapshot</h3>
             <div className="bg-emerald-50 dark:bg-emerald-900/20 p-4 rounded-lg border border-emerald-100 dark:border-emerald-800 flex justify-between items-center gap-4">
               <p className="text-sm text-emerald-800 dark:text-emerald-300 flex-1">
-                Salva i KPI attuali come dati di oggi. Un solo snapshot viene conservato al giorno (l'ultimo effettuato sovrascrive i precedenti).
+                Salva i KPI dell'archivio completo acquisito oggi (massimo 10 minuti fa). Non vengono letti automaticamente tutti i documenti. Un solo snapshot viene conservato al giorno.
               </p>
               <div className="flex gap-2">
                 <button onClick={handleExportSnapshotsCSV} className="btn bg-white border-emerald-200 text-emerald-700 hover:bg-emerald-50 shadow-sm flex gap-2">
@@ -1906,10 +2018,11 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
                 <p className="text-sm text-red-600 dark:text-red-300 mt-1">
                   Questa azione cancellerà <strong>TUTTE</strong> le riparazioni salvate.<br />
                   Gli utenti e le impostazioni non verranno eliminati. Azione IRREVERSIBILE.
+                  {service.useFirebase && <span className="block mt-2 font-bold">Reset sospeso su Firebase: la vecchia procedura è massiva e non sicura.</span>}
                 </p>
               </div>
               {!resetConfirm ? (
-                <button onClick={() => setResetConfirm(true)} className="px-6 py-3 bg-white border border-red-200 hover:bg-red-50 text-red-700 font-bold rounded-lg transition-colors flex items-center gap-2 shadow-sm">
+                <button onClick={() => setResetConfirm(true)} disabled={service.useFirebase} title={service.useFirebase ? 'Reset massivo sospeso per sicurezza Firestore' : 'Reset archivio locale'} className="px-6 py-3 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed text-red-700 font-bold rounded-lg transition-colors flex items-center gap-2 shadow-sm">
                   <Trash2 size={18} /> Ripulisci DB
                 </button>
               ) : (
@@ -3567,6 +3680,21 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
 
 // --- FEATURES: INVENTORY (V4.2) ---
 function InventoryView({ masterData, onUpdateMasterData }) {
+  const [usedPartsArchive, setUsedPartsArchive] = useState(null);
+  const [usedPartsError, setUsedPartsError] = useState('');
+  const handlePartsArchiveInput = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setUsedPartsError('');
+    setUsedPartsArchive(null);
+    try {
+      if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
+      const archive = parseRepairArchive(await file.text());
+      setUsedPartsArchive(archive);
+    } catch (err) { setUsedPartsError(err?.message || 'Errore archivio'); }
+    finally { event.target.value = ''; }
+  };
+
   // Inventory State
   // Use a derived state for parts to ensure we always write back to masterData
   const parts = masterData?.inventory || [];
@@ -3621,37 +3749,27 @@ function InventoryView({ masterData, onUpdateMasterData }) {
   };
 
   const exportUsedParts = async () => {
-    const repairs = await service.getRepairs();
-    const headers = ['ID Lavorazione', 'Nome Ricambio', 'Data Ingresso', 'Modello'];
-    const escape = (text) => {
-      if (text === null || text === undefined) return '""';
-      const str = String(text).replace(/"/g, '""').replace(/\n/g, ' ');
-      return `"${str}"`;
-    };
-
-    let csvRows = [];
-    repairs.forEach(r => {
-      if (r.replacedParts && Array.isArray(r.replacedParts)) {
-        r.replacedParts.forEach(partName => {
-          csvRows.push([
-            r.id,
-            partName,
-            r.dateIn,
-            r.model
-          ].map(escape).join(';'));
+    try {
+      const repairs = service.useFirebase ? usedPartsArchive?.repairs : await service.getRepairs();
+      if (!repairs) throw new Error('Carica prima il JSON completo esportato dal Manager in Impostazioni.');
+      const headers = ['ID Lavorazione', 'Nome Ricambio', 'Data Ingresso', 'Modello'];
+      const escape = value => '"' + String(value ?? '').replace(/"/g,'""').replace(/\n/g,' ') + '"';
+      const csvRows = [];
+      repairs.forEach(repair => {
+        if (Array.isArray(repair.replacedParts)) repair.replacedParts.forEach(name => {
+          csvRows.push([repair.id,name,repair.dateIn,repair.model].map(escape).join(';'));
         });
-      }
-    });
-
-    const csvContent = "data:text/csv;charset=utf-8,"
-      + [headers.map(escape).join(';'), ...csvRows].join('\n');
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `techlab_used_parts_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
+      });
+      const payload = '\uFEFF' + [headers.map(escape).join(';'), ...csvRows].join('\n');
+      const url = URL.createObjectURL(new Blob([payload],{type:'text/csv;charset=utf-8'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `techlab_used_parts_${new Date().toISOString().split('T')[0]}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err) { setUsedPartsError(err?.message || 'Report non disponibile'); }
   };
 
   const handleDelete = (id) => {
@@ -3664,12 +3782,22 @@ function InventoryView({ masterData, onUpdateMasterData }) {
 
   return (
     <div className="flex flex-col h-full bg-white dark:bg-slate-800 rounded-xl shadow p-6 animate-fade-in" >
+      {usedPartsError && <p className="text-sm text-red-600 mb-3" role="alert">{usedPartsError}</p>}
+      {usedPartsArchive && <p className="text-xs text-slate-500 mb-3">Report ricambi da archivio completo offline: {usedPartsArchive.recordCount} lavorazioni, acquisito il {new Date(usedPartsArchive.generatedAt).toLocaleString('it-IT')}.</p>}
       <div className="flex justify-between items-center mb-6">
         <h2 className="text-xl font-bold flex items-center gap-2">
           <Package className="text-indigo-600" /> Gestione Scorte & Ricambi
         </h2>
         <div className="flex gap-2">
-          <button onClick={exportUsedParts} className="px-4 py-2 bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600 rounded-lg flex items-center gap-2 font-medium transition-colors" title="Scarica Report Utilizzo">
+          {service.useFirebase && (
+            <label className="cursor-pointer px-4 py-2 bg-indigo-100 text-indigo-800 rounded-lg flex items-center gap-2 text-sm font-medium">
+              <Upload size={18} /> Importa archivio JSON
+              <input type="file" accept=".json,application/json" onChange={handlePartsArchiveInput} className="hidden" />
+            </label>
+          )}
+          <button onClick={exportUsedParts} disabled={service.useFirebase && !usedPartsArchive}
+            className="px-4 py-2 bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-50 dark:bg-slate-700 dark:text-slate-200 rounded-lg flex items-center gap-2 font-medium transition-colors"
+            title="Scarica report ricambi dall'archivio completo, senza query massive">
             <Download size={18} /> Export
           </button>
           <button onClick={() => {
@@ -4294,6 +4422,13 @@ function KPIView({ masterData }) {
   const [filters, setFilters] = useState({ status: null, category: null, model: null, dateIn: null, dateOut: null });
   const [raw, setRaw] = useState([]);
   const [selectedRecidivistTag, setSelectedRecidivistTag] = useState(null); // V4.6 Comparison Modal
+  const [fullArchiveLoaded, setFullArchiveLoaded] = useState(!service.useFirebase);
+  const [archiveInfo, setArchiveInfo] = useState(null);
+  const [importError, setImportError] = useState('');
+  const [liveCounts, setLiveCounts] = useState(null);
+  const [liveCountsError, setLiveCountsError] = useState('');
+  const [liveCountsLoading, setLiveCountsLoading] = useState(service.useFirebase);
+
 
   // Toggle Filters Helper
   const toggleFilter = (type, value) => {
@@ -4307,10 +4442,38 @@ function KPIView({ masterData }) {
 
   const clearFilters = () => setFilters({ status: null, category: null, model: null, dateIn: null, dateOut: null });
 
-  // Load Raw Data ONLY
+  // Live Firebase loads only aggregate counts; full analytics require an
+  // explicitly supplied, verified complete archive. Offline local mode unchanged.
   useEffect(() => {
-    service.getRepairs().then(setRaw);
+    let active = true;
+    if (!service.useFirebase) {
+      service.getRepairs().then(rows => { if (active) setRaw(rows); })
+        .catch(err => { if (active) setImportError(err?.message || 'Errore lettura offline'); });
+    } else {
+      service.getRepairGlobalCounts().then(counts => {
+        if (active) setLiveCounts(counts);
+      }).catch(err => {
+        if (active) setLiveCountsError(err?.message || 'Conteggi non disponibili');
+      }).finally(() => { if (active) setLiveCountsLoading(false); });
+    }
+    return () => { active = false; };
   }, []);
+
+  const importCompleteArchive = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setImportError('');
+    try {
+      if (file.size > 30 * 1024 * 1024) throw new Error('Archivio oltre 30 MB.');
+      const archive = parseRepairArchive(await file.text());
+      setRaw(archive.repairs);
+      setArchiveInfo(archive);
+      setFullArchiveLoaded(true);
+      setFilters({status:null,category:null,model:null,dateIn:null,dateOut:null});
+    } catch (err) {
+      setImportError(err?.message || 'Archivio non valido');
+    } finally { event.target.value = ''; }
+  };
 
   // Compute Statistics based on Filters
   const stats = useMemo(() => {
@@ -4558,6 +4721,60 @@ function KPIView({ masterData }) {
     document.body.removeChild(link);
   };
 
+  // No analytics chart or CSV may represent a sample as the full laboratory.
+  if (service.useFirebase && !fullArchiveLoaded) {
+    const groups = [
+      ['Ingresso',liveCounts?.ingresso],['Diagnosi',liveCounts?.diagnosi],
+      ['In Lavorazione',liveCounts?.processing],['Attesa Parti',liveCounts?.parts],
+      ['Staging',liveCounts?.staging],['Riparato',liveCounts?.completed],
+      ['Annullato',liveCounts?.cancelled],['Reso',liveCounts?.returned]
+    ];
+    const listed = groups.reduce((n, [,v]) => n + (Number(v) || 0), 0);
+    return (
+      <div className="space-y-5">
+        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm">
+          <h2 className="text-xl font-bold flex items-center gap-2"><Activity size={20} /> Analytics · modalità senza scansioni massive</h2>
+          <p className="text-sm text-slate-500 mt-2">
+            I conteggi live vengono dagli indici Firestore e non da un campione di lavorazioni.
+            Grafici, tempi medi, categorie, modelli, recidive ed export CSV richiedono un archivio completo JSON
+            ottenuto dall'esportazione manuale Manager nelle Impostazioni. Nessun dato viene letto
+            automaticamente dall'intera raccolta.
+          </p>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <label className="cursor-pointer inline-flex items-center gap-2 bg-indigo-600 text-white rounded-lg px-4 py-2 font-bold">
+              <Upload size={18} /> Carica archivio completo JSON
+              <input className="hidden" type="file" accept=".json,application/json" onChange={importCompleteArchive} />
+            </label>
+            <span className="text-xs text-slate-500">Il file rimane nel browser, non viene ricaricato su Firestore.</span>
+          </div>
+          {importError && <p className="text-sm text-red-600 mt-3" role="alert">{importError}</p>}
+        </div>
+        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm">
+          <h3 className="font-semibold mb-3">Conteggi globali live</h3>
+          {liveCountsLoading && <p>Caricamento aggregazioni…</p>}
+          {liveCountsError && <p className="text-red-600" role="alert">Conteggi non disponibili: {liveCountsError}</p>}
+          {liveCounts && (
+            <>
+              <p className="text-xs text-slate-500 mb-3">Aggiornati alle {new Date(liveCounts.checkedAt).toLocaleString('it-IT')} · cache massima 10 minuti</p>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Archivio totale</p><p className="text-2xl font-bold">{liveCounts.total}</p></div>
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Urgenti</p><p className="text-2xl font-bold">{liveCounts.urgent}</p></div>
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Con data uscita oggi</p><p className="text-2xl font-bold">{liveCounts.today}</p></div>
+                <div className="border dark:border-slate-700 rounded-lg p-3"><p className="text-xs text-slate-500">Altri stati</p><p className="text-2xl font-bold">{Math.max(0,liveCounts.total-listed)}</p></div>
+                {groups.map(([name,count]) => (
+                  <div key={name} className="border dark:border-slate-700 rounded-lg p-3">
+                    <p className="text-xs text-slate-500">{name}</p>
+                    <p className="text-2xl font-bold">{count}</p>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8', '#82ca9d'];
 
   // Helper Component for Cards
@@ -4597,7 +4814,10 @@ function KPIView({ masterData }) {
   return (
     <div className="space-y-6">
       <div className="flex justify-between items-center bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm">
-        <h2 className="text-xl font-bold flex items-center gap-2"><Activity /> Analytics & Report</h2>
+        <div>
+          <h2 className="text-xl font-bold flex items-center gap-2"><Activity /> Analytics & Report</h2>
+          {archiveInfo && <p className="text-xs text-amber-600 mt-1">Analisi da archivio completo offline · {archiveInfo.recordCount} record · acquisito il {new Date(archiveInfo.generatedAt).toLocaleString('it-IT')}. I valori non sono live.</p>}
+        </div>
         <div className="flex gap-2">
           {activeFilterCount > 0 && (
             <button onClick={clearFilters} className="flex items-center gap-2 px-4 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 font-bold transition-colors">
