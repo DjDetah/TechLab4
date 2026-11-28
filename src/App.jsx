@@ -16,7 +16,7 @@ import { initializeApp } from "firebase/app";
 import {
   doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, getFirestore,
   query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment,
-  getCountFromServer, limit as firestoreLimit, startAfter, Timestamp, and, or
+  getCountFromServer, limit as firestoreLimit, startAfter, documentId, Timestamp, and, or
 } from "firebase/firestore";
 import {
   getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged
@@ -28,6 +28,7 @@ import { toPng } from "html-to-image";
 import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
+import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, parseRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -217,6 +218,7 @@ class RepairService {
       datePartsMissing: dateToStr(data.datePartsMissing),
       dateResume: dateToStr(data.dateResume),
       dateRmaReturn: dateToStr(data.dateRmaReturn),
+      timeline: Array.isArray(data.timeline) ? data.timeline.map(item => ({ ...item, date: dateToStr(item.date) })) : [],
       rmaInfo: data.rmaInfo ? {
         ...data.rmaInfo,
         dateSent: dateToStr(data.rmaInfo.dateSent)
@@ -225,14 +227,45 @@ class RepairService {
   }
 
   async getRepairs() {
-    // Legacy: complete list required by global KPI. Do not use for ID/TAG lookups.
-    if (this.useFirebase) {
-      const q = query(collection(db, "repairs"), orderBy("dateIn", "desc"));
-      const snapshot = await getDocs(q);
-      return snapshot.docs.map(d => this.repairFromSnapshot(d));
-    }
+    // Fail closed in Firebase. This legacy API caused unbounded reads simply
+    // by opening Analytics, Mobile or a VideoWall. Offline local mode is unchanged.
+    if (this.useFirebase) throw new Error(
+      'Scansione completa Firestore disattivata. Usa le query aggregate, le pagine o l\'export amministrativo esplicito.'
+    );
     const data = localStorage.getItem(this.CACHE_KEY);
     return data ? JSON.parse(data) : [];
+  }
+
+  // The ONLY full repair archive path: manual, capped, counted, cursor-paginated.
+  // Never called from mount effects, polling, or navigation.
+  async exportRepairArchive({ onProgress = () => {}, shouldCancel = () => false } = {}) {
+    if (!this.useFirebase) {
+      const repairs = await this.getRepairs();
+      return createRepairArchive(repairs);
+    }
+    const ref = collection(db, 'repairs');
+    const initial = (await getCountFromServer(ref)).data().count;
+    assertRepairArchiveBudget(initial, REPAIR_ARCHIVE_MAX_DOCUMENTS);
+
+    const repairs = [];
+    let cursor = null;
+    while (repairs.length < initial) {
+      if (shouldCancel()) throw new Error('Esportazione annullata.');
+      const parts = [orderBy(documentId()), firestoreLimit(REPAIR_ARCHIVE_PAGE_SIZE)];
+      if (cursor) parts.push(startAfter(cursor));
+      const page = await getDocs(query(ref, ...parts));
+      if (page.empty) throw new Error('Esportazione non completa: archivio cambiato durante la lettura.');
+      for (const document of page.docs) repairs.push(this.repairFromSnapshot(document));
+      if (repairs.length > initial) throw new Error('Esportazione non consistente: archivio aggiornato durante la lettura.');
+      cursor = page.docs[page.docs.length - 1];
+      onProgress(repairs.length, initial);
+      if (page.size < REPAIR_ARCHIVE_PAGE_SIZE && repairs.length < initial)
+        throw new Error('Esportazione interrotta: pagine insufficienti.');
+    }
+    if (shouldCancel()) throw new Error('Esportazione annullata.');
+    const after = (await getCountFromServer(ref)).data().count;
+    if (after !== initial) throw new Error('Archivio variato durante il download. Ripetere quando stabile.');
+    return createRepairArchive(repairs, initial);
   }
 
   // Paginazione sul server: mai caricare tutte le repairs per la tabella.
