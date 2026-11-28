@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "npm run test:offline && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:offline": "node --test tests/repairQueryHelpers.test.js tests/repairPagingUtils.test.js"
   },
   "dependencies": {
     "clsx": "^2.1.1",
