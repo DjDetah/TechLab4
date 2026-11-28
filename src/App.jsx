@@ -1548,6 +1548,12 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
   const [localMaster, setLocalMaster] = useState(masterData || INITIAL_SETTINGS);
   const [saved, setSaved] = useState(false);
   const [resetConfirm, setResetConfirm] = useState(false);
+  const [repairArchive, setRepairArchive] = useState(null); // in-memory only; never localStorage
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveProgress, setArchiveProgress] = useState('');
+  const [archiveError, setArchiveError] = useState('');
+  const archiveCancelled = useRef(false);
+
 
   // Helper for list management
   const updateList = (key, newList) => {
@@ -1572,38 +1578,92 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
     setTimeout(() => setSaved(false), 2000);
   };
 
-  const handleSaveSnapshot = async () => {
-    if (!window.confirm("Sei sicuro di voler salvare lo snapshot odierno? Sovrascriverà l'eventuale salvataggio di oggi.")) return;
+  const handleExportRepairArchive = async () => {
+    if (profile?.role !== 'manager' || archiveBusy) return;
+    if (!window.confirm('Esportazione completa: verranno letti una sola volta fino a 6.000 documenti Firestore, in pagine da 200. Questa operazione consuma quota. Procedere?')) return;
+    setArchiveBusy(true);
+    setArchiveError('');
+    setArchiveProgress('Verifica limite e conteggio...');
+    archiveCancelled.current = false;
     try {
-      const data = await service.getRepairs();
+      const archive = await service.exportRepairArchive({
+        onProgress: (done, total) => setArchiveProgress(`${done} / ${total} lavorazioni lette`),
+        shouldCancel: () => archiveCancelled.current
+      });
+      if (archiveCancelled.current) throw new Error('Esportazione annullata.');
+      const payload = JSON.stringify(archive, null, 2);
+      const blob = new Blob([payload], {type: 'application/json;charset=utf-8'});
+      if (blob.size > 30 * 1024 * 1024) throw new Error('File superiore a 30 MB. Richiesto export server dedicato.');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `techlab_archivio_completo_${archive.generatedAt.slice(0,10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setRepairArchive(archive);
+      setArchiveProgress(`Archivio completo: ${archive.recordCount} record, pronto anche per Snapshot.`);
+    } catch (err) {
+      setArchiveError(err?.message || 'Errore esportazione');
+      setArchiveProgress('');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const handleLoadRepairArchive = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setArchiveError('');
+    setRepairArchive(null);
+    try {
+      if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
+      const parsed = parseRepairArchive(await file.text());
+      setRepairArchive(parsed);
+      setArchiveProgress(`Archivio importato: ${parsed.recordCount} lavorazioni, acquisito il ${new Date(parsed.generatedAt).toLocaleString('it-IT')}.`);
+    } catch (err) {
+      setArchiveError(err?.message || 'Errore importazione archivio');
+    } finally { event.target.value = ''; }
+  };
+
+  const handleSaveSnapshot = async () => {
+    if (profile?.role !== 'manager') return;
+    if (!repairArchive) {
+      alert('Per uno snapshot corretto serve un archivio JSON completo esportato e caricato. Nessuna scansione automatica è consentita.');
+      return;
+    }
+    if (archiveAgeMinutes(repairArchive) > 10 ||
+        new Date(repairArchive.generatedAt).toDateString() !== new Date().toDateString()) {
+      alert('Archivio non recente (massimo 10 minuti e acquisizione nel giorno corrente). Riesportare prima di salvare uno snapshot.');
+      return;
+    }
+    if (!window.confirm('Salvare lo snapshot calcolato sull\'archivio completo appena esportato? L\'operazione sovrascrive lo snapshot di oggi.')) return;
+    try {
       const settings = await service.getSettings();
-      // calculateDailyMetrics is exported at the bottom, but we can call it if it's hoisted or we can just fetch it. 
-      // Actually, since calculateDailyMetrics is defined later as a const, it might not be hoisted. 
-      // Let's ensure it works. It's inside a click handler, so it should be fine.
-      const metrics = calculateDailyMetrics(data || [], settings.categoryTargets || {});
-      const dateStr = new Date().toISOString().split('T')[0];
+      const metrics = calculateDailyMetrics(repairArchive.repairs, settings.categoryTargets || {});
+      const now = new Date();
+      const dateStr = [
+        now.getFullYear(), String(now.getMonth()+1).padStart(2,'0'), String(now.getDate()).padStart(2,'0')
+      ].join('-');
       const snapshot = {
         date: dateStr,
         timestamp: Date.now(),
+        source: {kind:'complete-archive', recordCount:repairArchive.recordCount, generatedAt:repairArchive.generatedAt},
         metrics: {
-          ingresso: metrics.ingresso,
-          ingressoOggi: metrics.ingressoOggi,
-          inLavorazione: metrics.inLavorazione,
-          attesaParti: metrics.attesaParti,
-          attesaPartiOggi: metrics.attesaPartiOggi,
-          stagingTotal: metrics.stagingTotal,
-          stagingOggi: metrics.stagingOggi,
-          lavorate: metrics.lavorate,
-          completateGlobale: metrics.completateGlobale,
-          backlogGlobale: metrics.backlogGlobale
+          ingresso: metrics.ingresso, ingressoOggi: metrics.ingressoOggi,
+          inLavorazione: metrics.inLavorazione, attesaParti: metrics.attesaParti,
+          attesaPartiOggi: metrics.attesaPartiOggi, stagingTotal: metrics.stagingTotal,
+          stagingOggi: metrics.stagingOggi, lavorate: metrics.lavorate,
+          completateGlobale: metrics.completateGlobale, backlogGlobale: metrics.backlogGlobale
         },
         categoryPerformances: metrics.categoryPerformances
       };
       await service.saveDailySnapshot(snapshot);
-      alert("Snapshot salvato correttamente!");
+      alert('Snapshot salvato dall\'archivio completo. Dati aggiornati fino al momento dell\'esportazione.');
     } catch (err) {
       console.error(err);
-      alert("Errore nel salvataggio dello snapshot.");
+      alert('Errore salvataggio snapshot: ' + (err?.message || 'sconosciuto'));
     }
   };
 
@@ -1683,13 +1743,39 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
           </div>
         )}
 
+        {/* SECTION 0.4: ARCHIVIO COMPLETO MANUALE, SENZA LETTURE AUTOMATICHE */}
+        {profile?.role === 'manager' && (
+          <div className="space-y-3 mb-8 border-t pt-8 dark:border-slate-700">
+            <h3 className="text-lg font-bold flex items-center gap-2"><Download size={19} /> Archivio completo · esportazione controllata</h3>
+            <p className="text-sm text-gray-600 dark:text-slate-300">
+              Solo su comando esplicito: conteggio preventivo, pagine da 200 record, massimo 6.000 lavorazioni,
+              verifica finale. L'operazione consuma letture Firestore; non viene eseguita all'apertura della pagina.
+              Scarica un JSON completo per Analytics e Snapshot. Evita di condividerlo: può contenere informazioni riservate.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" disabled={archiveBusy} onClick={handleExportRepairArchive}
+                className="btn bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white">
+                <Download size={18} /> Esporta JSON completo
+              </button>
+              {archiveBusy && <button type="button" onClick={() => { archiveCancelled.current = true; }}
+                className="btn bg-amber-100 text-amber-800">Interrompi dopo questa pagina</button>}
+              <label className="btn bg-slate-100 dark:bg-slate-700 cursor-pointer">
+                <Upload size={18} /> Carica archivio JSON esistente
+                <input type="file" accept=".json,application/json" className="hidden" onChange={handleLoadRepairArchive} />
+              </label>
+            </div>
+            {archiveProgress && <p className="text-xs text-slate-500" aria-live="polite">{archiveProgress}</p>}
+            {archiveError && <p className="text-sm text-red-600" role="alert">{archiveError}</p>}
+          </div>
+        )}
+
         {/* SECTION 0.5: SNAPSHOT QUOTIDIANO */}
         {profile?.role === 'manager' && (
           <div className="space-y-4 mb-8 border-t pt-8 dark:border-slate-700">
             <h3 className="text-lg font-bold flex items-center gap-2"><Database className="text-emerald-400" /> Storico e Snapshot</h3>
             <div className="bg-emerald-50 dark:bg-emerald-900/20 p-4 rounded-lg border border-emerald-100 dark:border-emerald-800 flex justify-between items-center gap-4">
               <p className="text-sm text-emerald-800 dark:text-emerald-300 flex-1">
-                Salva i KPI attuali come dati di oggi. Un solo snapshot viene conservato al giorno (l'ultimo effettuato sovrascrive i precedenti).
+                Salva i KPI dell'archivio completo acquisito oggi (massimo 10 minuti fa). Non vengono letti automaticamente tutti i documenti. Un solo snapshot viene conservato al giorno.
               </p>
               <div className="flex gap-2">
                 <button onClick={handleExportSnapshotsCSV} className="btn bg-white border-emerald-200 text-emerald-700 hover:bg-emerald-50 shadow-sm flex gap-2">
