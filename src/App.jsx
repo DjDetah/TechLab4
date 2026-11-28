@@ -1,4 +1,5 @@
 import React, { useState, useEffect, createContext, useContext, useRef, useMemo } from 'react';
+import AnalyticsView, { clearAnalyticsSession } from './AnalyticsView.jsx';
 import {
   LayoutDashboard, Plus, Search, User, LogOut, Moon, Sun,
   ChevronLeft, ChevronRight, X, Phone, Mail, MapPin,
@@ -15,7 +16,7 @@ import QRCode from "react-qr-code";
 import { initializeApp } from "firebase/app";
 import {
   doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, getFirestore,
-  query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment
+  query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment, onSnapshot
 } from "firebase/firestore";
 import {
   getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged
@@ -202,30 +203,57 @@ class RepairService {
 
   // --- REPAIRS ---
 
+  repairFromSnapshot(d) {
+    const data = d.data();
+    return {
+      id: d.id, ...data,
+      dateIn: dateToStr(data.dateIn), dateStart: dateToStr(data.dateStart),
+      dateOut: dateToStr(data.dateOut), datePartsMissing: dateToStr(data.datePartsMissing),
+      dateResume: dateToStr(data.dateResume), dateRmaReturn: dateToStr(data.dateRmaReturn),
+      rmaInfo: data.rmaInfo ? {...data.rmaInfo,dateSent:dateToStr(data.rmaInfo.dateSent)} : null
+    };
+  }
+
   async getRepairs() {
     if (this.useFirebase) {
       const q = query(collection(db, "repairs"), orderBy("dateIn", "desc"));
       const snapshot = await getDocs(q);
-      return snapshot.docs.map(d => {
-        const data = d.data();
-        return {
-          id: d.id,
-          ...data,
-          dateIn: dateToStr(data.dateIn),
-          dateStart: dateToStr(data.dateStart),
-          dateOut: dateToStr(data.dateOut),
-          datePartsMissing: dateToStr(data.datePartsMissing),
-          dateResume: dateToStr(data.dateResume),
-          dateRmaReturn: dateToStr(data.dateRmaReturn),
-          rmaInfo: data.rmaInfo ? {
-            ...data.rmaInfo,
-            dateSent: dateToStr(data.rmaInfo.dateSent)
-          } : null
-        };
-      });
+      return snapshot.docs.map(d => this.repairFromSnapshot(d));
     }
     const data = localStorage.getItem(this.CACHE_KEY);
     return data ? JSON.parse(data) : [];
+  }
+
+  // Initial subscribe reads all matching repairs ONCE; thereafter only changed docs are billed
+  // while connected. On reconnect a full re-read may be charged by Firestore.
+  subscribeRepairs(onData, onError = console.error) {
+    if (!this.useFirebase) {
+      this.getRepairs().then(rows => onData(rows, {fromCache:true})).catch(onError);
+      return () => {};
+    }
+    const q = query(collection(db, "repairs"), orderBy("dateIn", "desc"));
+    return onSnapshot(q, {includeMetadataChanges:true}, snapshot => {
+      onData(snapshot.docs.map(d => this.repairFromSnapshot(d)), snapshot.metadata);
+    }, onError);
+  }
+
+  subscribeSettings(onData, onError = console.error) {
+    if (!this.useFirebase) {
+      this.getSettings().then(onData).catch(onError);
+      return () => {};
+    }
+    return onSnapshot(doc(db, "settings", "lists"), snapshot => {
+      onData(snapshot.exists() ? {...INITIAL_SETTINGS, ...snapshot.data()} : INITIAL_SETTINGS);
+    }, onError);
+  }
+
+  subscribeDailySnapshots(onData, onError = console.error) {
+    if (!this.useFirebase) {
+      this.getDailySnapshots().then(onData).catch(onError);
+      return () => {};
+    }
+    return onSnapshot(query(collection(db, "daily_snapshots"), orderBy("date", "asc")),
+      snapshot => onData(snapshot.docs.map(d => d.data())), onError);
   }
 
   async getRepairById(id) {
@@ -880,6 +908,7 @@ export default function App() {
     if (v === 'videowall') return 'videowall';
     if (v === 'videowall2') return 'videowall2';
     if (v === 'videowall3') return 'videowall3';
+    if (v === 'analytics') return 'analytics';
     return 'table';
   });
   const [sidebarOpen, setSidebarOpen] = useState(false); // Mobile drawer
@@ -893,6 +922,7 @@ export default function App() {
           setUser(u);
           setProfile(p);
         } else {
+          clearAnalyticsSession();
           setUser(null);
           setProfile(null);
         }
@@ -904,6 +934,19 @@ export default function App() {
     }
     if (window.matchMedia('(prefers-color-scheme: dark)').matches) setDarkMode(true);
   }, []);
+
+  // Espone il link ?view=analytics senza modificare le rotte operative esistenti.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const current = url.searchParams.get('view');
+    if (view === 'analytics' && current !== 'analytics') {
+      url.searchParams.set('view', 'analytics');
+      window.history.replaceState(null, '', url.toString());
+    } else if (view !== 'analytics' && current === 'analytics') {
+      url.searchParams.delete('view');
+      window.history.replaceState(null, '', url.toString());
+    }
+  }, [view]);
 
   // SLA Configuration State (Persisted in localStorage)
   const [slaConfig, setSlaConfig] = useState(() => {
@@ -957,9 +1000,11 @@ export default function App() {
   if (!user) return <AuthScreen onLogin={() => { }} />;
 
   return (
-    <AuthContext.Provider value={{ user, profile, refreshProfile: async () => setProfile(await service.getUserProfile(user.uid)), logout: () => { service.logout(); } }}>
+    <AuthContext.Provider value={{ user, profile, refreshProfile: async () => setProfile(await service.getUserProfile(user.uid)), logout: () => { clearAnalyticsSession(); service.logout(); } }}>
       <NavigationContext.Provider value={{ view, setView, sidebarOpen, setSidebarOpen, collapsed, setCollapsed }}>
-        {view === 'operator' ? (
+        {view === 'analytics' ? (
+          <AnalyticsView db={db} user={user} profile={profile} onBack={() => setView('table')} />
+        ) : view === 'operator' ? (
           <MobileOperatorLayout>
             <OperatorDashboard />
           </MobileOperatorLayout>
@@ -1102,6 +1147,7 @@ function Sidebar({ masterData }) {
               <div className={collapsed ? "mt-4 border-t border-gray-100 dark:border-slate-700 pt-4" : ""}>
                 <NavLink icon={Users} label="Team" viewName="team" current={view} setView={setView} collapsed={collapsed} />
                 <NavLink icon={Activity} label="KPI" viewName="kpi" current={view} setView={setView} collapsed={collapsed} />
+                <NavLink icon={Database} label="Analytics" viewName="analytics" current={view} setView={setView} collapsed={collapsed} />
                 <NavLink icon={Award} label="Leaderboard" viewName="leaderboard" current={view} setView={setView} collapsed={collapsed} />
                 <NavLink icon={Settings} label="Impostazioni" viewName="settings" current={view} setView={setView} collapsed={collapsed} />
               </div>
@@ -4890,25 +4936,29 @@ function MobileTicketDetail({ id, onBack }) {
 
 // Missing icons import correction if needed: PlayCircle, PauseCircle
 
+function VideoWallSyncIndicator({state}) {
+  const statuses={
+    live:['Sincronizzato','bg-emerald-500/15 text-emerald-300 border-emerald-600/40'],
+    cached:['Solo cache - connessione da verificare','bg-amber-500/15 text-amber-200 border-amber-600/40'],
+    connecting:['Collegamento dati...','bg-slate-500/20 text-slate-300 border-slate-500/40'],
+    error:['Errore collegamento - dati non aggiornati','bg-red-500/20 text-red-300 border-red-600/40']
+  };
+  const [label,classes]=statuses[state]||statuses.connecting;
+  return <div role="status" aria-live="polite" className={'fixed bottom-3 right-4 z-[120] rounded-full border px-3 py-1 text-xs font-semibold backdrop-blur-md pointer-events-none '+classes}>{label}</div>;
+}
+
 // --- FEATURES: VIDEOWALL (V5.3) ---
 function VideoWallView() {
   const [repairs, setRepairs] = useState([]);
   const [time, setTime] = useState(new Date());
 
-  // 0. Auto-Fetch Realtime Data
+  const [repairsSync, setRepairsSync] = useState('connecting');
   useEffect(() => {
-    let active = true;
-    const fetchData = async () => {
-      try {
-        const data = await service.getRepairs();
-        if (active) setRepairs(data || []);
-      } catch (e) {
-        console.error("VideoWall Failed to fetch live repairs:", e);
-      }
-    };
-    fetchData(); // run immediately
-    const poller = setInterval(fetchData, 15000); // Poll every 15s to keep board alive
-    return () => { active = false; clearInterval(poller); };
+    const unsub = service.subscribeRepairs((rows,meta)=>{
+      setRepairs(rows||[]);
+      setRepairsSync(meta?.fromCache?'cached':'live');
+    }, err=>{ console.error('VideoWall repairs:',err); setRepairsSync('error'); });
+    return unsub;
   }, []);
 
   const [chartData, setChartData] = useState([]);
@@ -5132,6 +5182,7 @@ function VideoWallView() {
 
   return (
     <div className="min-h-screen min-w-full bg-slate-950 text-white p-8 font-sans overflow-hidden flex flex-col fixed inset-0 z-50">
+      <VideoWallSyncIndicator state={repairsSync} />
       
       {/* DEV BUTTONS */}
       <div className="absolute top-6 right-8 z-[100] flex gap-3">
@@ -5989,28 +6040,19 @@ function VideoWallLabView() {
   const [generatingPdf, setGeneratingPdf] = useState(false);
   const reportTemplateRef = useRef(null);
 
-  useEffect(() => {
-    let active = true;
-    const fetchData = async () => {
-      try {
-        const [data, settings, snapData] = await Promise.all([
-          service.getRepairs(),
-          service.getSettings(),
-          service.getDailySnapshots()
-        ]);
-        if (active) {
-          setRepairs(data || []);
-          setCategoryTargets(settings.categoryTargets || {});
-          setCategories(settings.categories || []);
-          setSnapshots(snapData || []);
-        }
-      } catch (e) {
-        console.error("VideoWallLab Failed to fetch data:", e);
-      }
-    };
-    fetchData(); // run immediately
-    const poller = setInterval(fetchData, 15 * 60 * 1000); // 15 mins
-    return () => { active = false; clearInterval(poller); };
+  const [repairsSync, setRepairsSync] = useState('connecting');
+  useEffect(()=>{
+    const unRepairs=service.subscribeRepairs((rows,meta)=>{
+      setRepairs(rows||[]);
+      setRepairsSync(meta?.fromCache?'cached':'live');
+    },err=>{console.error('VideoWallLab repairs:',err);setRepairsSync('error');});
+    const unSettings=service.subscribeSettings(settings=>{
+      setCategoryTargets(settings.categoryTargets||{});
+      setCategories(settings.categories||[]);
+    },err=>console.error('VideoWallLab settings:',err));
+    const unSnapshots=service.subscribeDailySnapshots(rows=>setSnapshots(rows||[]),
+      err=>console.error('VideoWallLab snapshots:',err));
+    return ()=>{unRepairs();unSettings();unSnapshots();};
   }, []);
 
   useEffect(() => {
@@ -6086,6 +6128,7 @@ function VideoWallLabView() {
 
   return (
     <div className="min-h-screen bg-slate-900 text-white p-6 font-sans overflow-hidden flex flex-col">
+      <VideoWallSyncIndicator state={repairsSync} />
       {/* HEADER */}
       <div className="flex justify-between items-center mb-8 px-2">
         <div className="flex items-center gap-6">
@@ -6164,25 +6207,16 @@ function VideoWall3View() {
   const [categoryTargets, setCategoryTargets] = useState({});
   const [time, setTime] = useState(new Date());
 
-  useEffect(() => {
-    let active = true;
-    const fetchData = async () => {
-      try {
-        const [data, settings] = await Promise.all([
-          service.getRepairs(),
-          service.getSettings()
-        ]);
-        if (active) {
-          setRepairs(data || []);
-          setCategoryTargets(settings.categoryTargets || {});
-        }
-      } catch (e) {
-        console.error("VideoWall3 Failed to fetch data:", e);
-      }
-    };
-    fetchData(); // run immediately
-    const poller = setInterval(fetchData, 15 * 60 * 1000); // 15 mins
-    return () => { active = false; clearInterval(poller); };
+  const [repairsSync, setRepairsSync] = useState('connecting');
+  useEffect(()=>{
+    const unRepairs=service.subscribeRepairs((rows,meta)=>{
+      setRepairs(rows||[]);
+      setRepairsSync(meta?.fromCache?'cached':'live');
+    },err=>{console.error('VideoWall3 repairs:',err);setRepairsSync('error');});
+    const unSettings=service.subscribeSettings(settings=>{
+      setCategoryTargets(settings.categoryTargets||{});
+    },err=>console.error('VideoWall3 settings:',err));
+    return ()=>{unRepairs();unSettings();};
   }, []);
 
   useEffect(() => {
@@ -6197,6 +6231,7 @@ function VideoWall3View() {
 
   return (
     <div className="min-h-screen bg-slate-900 text-white p-6 font-sans overflow-hidden flex flex-col justify-center">
+      <VideoWallSyncIndicator state={repairsSync} />
       {/* HEADER */}
       <div className="flex justify-between items-center mb-8 px-2">
         <div className="flex items-center gap-6">
