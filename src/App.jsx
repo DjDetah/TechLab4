@@ -1,4 +1,5 @@
 import React, { useState, useEffect, createContext, useContext, useRef, useMemo } from 'react';
+import AnalyticsView, { clearAnalyticsSession } from './AnalyticsView.jsx';
 import {
   LayoutDashboard, Plus, Search, User, LogOut, Moon, Sun,
   ChevronLeft, ChevronRight, X, Phone, Mail, MapPin,
@@ -880,6 +881,7 @@ export default function App() {
     if (v === 'videowall') return 'videowall';
     if (v === 'videowall2') return 'videowall2';
     if (v === 'videowall3') return 'videowall3';
+    if (v === 'analytics') return 'analytics';
     return 'table';
   });
   const [sidebarOpen, setSidebarOpen] = useState(false); // Mobile drawer
@@ -893,6 +895,7 @@ export default function App() {
           setUser(u);
           setProfile(p);
         } else {
+          clearAnalyticsSession();
           setUser(null);
           setProfile(null);
         }
@@ -904,6 +907,19 @@ export default function App() {
     }
     if (window.matchMedia('(prefers-color-scheme: dark)').matches) setDarkMode(true);
   }, []);
+
+  // Espone il link ?view=analytics senza modificare le rotte operative esistenti.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const current = url.searchParams.get('view');
+    if (view === 'analytics' && current !== 'analytics') {
+      url.searchParams.set('view', 'analytics');
+      window.history.replaceState(null, '', url.toString());
+    } else if (view !== 'analytics' && current === 'analytics') {
+      url.searchParams.delete('view');
+      window.history.replaceState(null, '', url.toString());
+    }
+  }, [view]);
 
   // SLA Configuration State (Persisted in localStorage)
   const [slaConfig, setSlaConfig] = useState(() => {
@@ -957,9 +973,11 @@ export default function App() {
   if (!user) return <AuthScreen onLogin={() => { }} />;
 
   return (
-    <AuthContext.Provider value={{ user, profile, refreshProfile: async () => setProfile(await service.getUserProfile(user.uid)), logout: () => { service.logout(); } }}>
+    <AuthContext.Provider value={{ user, profile, refreshProfile: async () => setProfile(await service.getUserProfile(user.uid)), logout: () => { clearAnalyticsSession(); service.logout(); } }}>
       <NavigationContext.Provider value={{ view, setView, sidebarOpen, setSidebarOpen, collapsed, setCollapsed }}>
-        {view === 'operator' ? (
+        {view === 'analytics' ? (
+          <AnalyticsView db={db} user={user} profile={profile} onBack={() => setView('table')} />
+        ) : view === 'operator' ? (
           <MobileOperatorLayout>
             <OperatorDashboard />
           </MobileOperatorLayout>
@@ -1102,6 +1120,7 @@ function Sidebar({ masterData }) {
               <div className={collapsed ? "mt-4 border-t border-gray-100 dark:border-slate-700 pt-4" : ""}>
                 <NavLink icon={Users} label="Team" viewName="team" current={view} setView={setView} collapsed={collapsed} />
                 <NavLink icon={Activity} label="KPI" viewName="kpi" current={view} setView={setView} collapsed={collapsed} />
+                <NavLink icon={Database} label="Analytics" viewName="analytics" current={view} setView={setView} collapsed={collapsed} />
                 <NavLink icon={Award} label="Leaderboard" viewName="leaderboard" current={view} setView={setView} collapsed={collapsed} />
                 <NavLink icon={Settings} label="Impostazioni" viewName="settings" current={view} setView={setView} collapsed={collapsed} />
               </div>
