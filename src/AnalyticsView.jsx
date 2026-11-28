@@ -132,15 +132,19 @@ export default function AnalyticsView({db,user,profile,onBack}) {
   useEffect(()=>{
     const onMessage = event=>{
       if(event.origin!==window.location.origin ||
-         event.source!==frame.current?.contentWindow ||
-         event.data?.type!=='techlab-analytics-imported-excel-v1') return;
+         event.source!==frame.current?.contentWindow) return;
+      if(event.data?.type==='techlab-analytics-request-full-v1'){
+        deliver(sessionDataset?.uid===user?.uid?sessionDataset:null);
+        return;
+      }
+      if(event.data?.type!=='techlab-analytics-imported-excel-v1')return;
       detach();
       sessionDataset=null;
       setLoaded(null);setInfo(null);setLoading(false);setMode('excel');setError('');
     };
     window.addEventListener('message',onMessage);
     return ()=>window.removeEventListener('message',onMessage);
-  },[detach]);
+  },[detach,deliver,user?.uid]);
 
   const stopLive=()=>{
     detach();
@@ -172,6 +176,7 @@ export default function AnalyticsView({db,user,profile,onBack}) {
             setMode('cached');setLoading(false);return;
           }
           if(first && snapshot.empty) {
+            detach();
             setError('Firestore non ha restituito lavorazioni. Verificare permessi e progetto.');
             setMode('error');setLoading(false);return;
           }
