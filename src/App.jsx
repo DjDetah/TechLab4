@@ -665,16 +665,9 @@ class RepairService {
       localStorage.removeItem(this.CACHE_KEY);
       return;
     }
-    // Batch delete (max 500 per batch)
-    const q = query(collection(db, "repairs"));
-    const snapshot = await getDocs(q);
-    const batch = writeBatch(db);
-
-    snapshot.docs.forEach((doc) => {
-      batch.delete(doc.ref);
-    });
-
-    await batch.commit();
+    // Explicitly disabled: the legacy implementation scanned everything and
+    // attempted to delete >500 docs in one batch. Requires separate migration plan.
+    throw new Error('Reset massivo Firebase sospeso. Eseguire solo una procedura amministrativa validata.');
   }
 
   // --- MAGLASER IMPORT (V4.8) ---
@@ -2025,10 +2018,11 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
                 <p className="text-sm text-red-600 dark:text-red-300 mt-1">
                   Questa azione cancellerà <strong>TUTTE</strong> le riparazioni salvate.<br />
                   Gli utenti e le impostazioni non verranno eliminati. Azione IRREVERSIBILE.
+                  {service.useFirebase && <span className="block mt-2 font-bold">Reset sospeso su Firebase: la vecchia procedura è massiva e non sicura.</span>}
                 </p>
               </div>
               {!resetConfirm ? (
-                <button onClick={() => setResetConfirm(true)} className="px-6 py-3 bg-white border border-red-200 hover:bg-red-50 text-red-700 font-bold rounded-lg transition-colors flex items-center gap-2 shadow-sm">
+                <button onClick={() => setResetConfirm(true)} disabled={service.useFirebase} title={service.useFirebase ? 'Reset massivo sospeso per sicurezza Firestore' : 'Reset archivio locale'} className="px-6 py-3 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed text-red-700 font-bold rounded-lg transition-colors flex items-center gap-2 shadow-sm">
                   <Trash2 size={18} /> Ripulisci DB
                 </button>
               ) : (
