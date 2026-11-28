@@ -3686,6 +3686,21 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
 
 // --- FEATURES: INVENTORY (V4.2) ---
 function InventoryView({ masterData, onUpdateMasterData }) {
+  const [usedPartsArchive, setUsedPartsArchive] = useState(null);
+  const [usedPartsError, setUsedPartsError] = useState('');
+  const handlePartsArchiveInput = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setUsedPartsError('');
+    setUsedPartsArchive(null);
+    try {
+      if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
+      const archive = parseRepairArchive(await file.text());
+      setUsedPartsArchive(archive);
+    } catch (err) { setUsedPartsError(err?.message || 'Errore archivio'); }
+    finally { event.target.value = ''; }
+  };
+
   // Inventory State
   // Use a derived state for parts to ensure we always write back to masterData
   const parts = masterData?.inventory || [];
@@ -3740,37 +3755,27 @@ function InventoryView({ masterData, onUpdateMasterData }) {
   };
 
   const exportUsedParts = async () => {
-    const repairs = await service.getRepairs();
-    const headers = ['ID Lavorazione', 'Nome Ricambio', 'Data Ingresso', 'Modello'];
-    const escape = (text) => {
-      if (text === null || text === undefined) return '""';
-      const str = String(text).replace(/"/g, '""').replace(/\n/g, ' ');
-      return `"${str}"`;
-    };
-
-    let csvRows = [];
-    repairs.forEach(r => {
-      if (r.replacedParts && Array.isArray(r.replacedParts)) {
-        r.replacedParts.forEach(partName => {
-          csvRows.push([
-            r.id,
-            partName,
-            r.dateIn,
-            r.model
-          ].map(escape).join(';'));
+    try {
+      const repairs = service.useFirebase ? usedPartsArchive?.repairs : await service.getRepairs();
+      if (!repairs) throw new Error('Carica prima il JSON completo esportato dal Manager in Impostazioni.');
+      const headers = ['ID Lavorazione', 'Nome Ricambio', 'Data Ingresso', 'Modello'];
+      const escape = value => '"' + String(value ?? '').replace(/"/g,'""').replace(/\n/g,' ') + '"';
+      const csvRows = [];
+      repairs.forEach(repair => {
+        if (Array.isArray(repair.replacedParts)) repair.replacedParts.forEach(name => {
+          csvRows.push([repair.id,name,repair.dateIn,repair.model].map(escape).join(';'));
         });
-      }
-    });
-
-    const csvContent = "data:text/csv;charset=utf-8,"
-      + [headers.map(escape).join(';'), ...csvRows].join('\n');
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `techlab_used_parts_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
+      });
+      const payload = '\uFEFF' + [headers.map(escape).join(';'), ...csvRows].join('\n');
+      const url = URL.createObjectURL(new Blob([payload],{type:'text/csv;charset=utf-8'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `techlab_used_parts_${new Date().toISOString().split('T')[0]}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err) { setUsedPartsError(err?.message || 'Report non disponibile'); }
   };
 
   const handleDelete = (id) => {
@@ -3783,12 +3788,22 @@ function InventoryView({ masterData, onUpdateMasterData }) {
 
   return (
     <div className="flex flex-col h-full bg-white dark:bg-slate-800 rounded-xl shadow p-6 animate-fade-in" >
+      {usedPartsError && <p className="text-sm text-red-600 mb-3" role="alert">{usedPartsError}</p>}
+      {usedPartsArchive && <p className="text-xs text-slate-500 mb-3">Report ricambi da archivio completo offline: {usedPartsArchive.recordCount} lavorazioni, acquisito il {new Date(usedPartsArchive.generatedAt).toLocaleString('it-IT')}.</p>}
       <div className="flex justify-between items-center mb-6">
         <h2 className="text-xl font-bold flex items-center gap-2">
           <Package className="text-indigo-600" /> Gestione Scorte & Ricambi
         </h2>
         <div className="flex gap-2">
-          <button onClick={exportUsedParts} className="px-4 py-2 bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600 rounded-lg flex items-center gap-2 font-medium transition-colors" title="Scarica Report Utilizzo">
+          {service.useFirebase && (
+            <label className="cursor-pointer px-4 py-2 bg-indigo-100 text-indigo-800 rounded-lg flex items-center gap-2 text-sm font-medium">
+              <Upload size={18} /> Importa archivio JSON
+              <input type="file" accept=".json,application/json" onChange={handlePartsArchiveInput} className="hidden" />
+            </label>
+          )}
+          <button onClick={exportUsedParts} disabled={service.useFirebase && !usedPartsArchive}
+            className="px-4 py-2 bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-50 dark:bg-slate-700 dark:text-slate-200 rounded-lg flex items-center gap-2 font-medium transition-colors"
+            title="Scarica report ricambi dall'archivio completo, senza query massive">
             <Download size={18} /> Export
           </button>
           <button onClick={() => {
