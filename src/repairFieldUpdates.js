@@ -2,7 +2,8 @@ import { canonicalTag } from './repairQueryHelpers.js';
 
 // Only existing metadata edits: never allow status or process-date changes.
 const EDITABLE_FIELDS = new Set([
-  'tag', 'serial', 'techNotes', 'template', 'priorityClaim', 'replacedParts'
+  'tag', 'serial', 'techNotes', 'template', 'priorityClaim', 'replacedParts',
+  'assignedTo', 'assignmentHistory'
 ]);
 
 export function buildRepairFieldPatch(fields) {

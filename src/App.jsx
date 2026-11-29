@@ -2389,6 +2389,8 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
   }, [isReassigning]);
 
   const handleStatusUpdate = async (newStatus, extra = {}) => {
+    // No workflow transition, no new timeline event. Other edits use updateRepairFields.
+    if (newStatus === repair.status) return;
     // V4.1 GRAB LOGIC:
     // If starting work ('In Lavorazione') and nobody is assigned, assign to current user.
     if (newStatus === 'In Lavorazione' && !repair.assignedTo) {
@@ -3051,7 +3053,7 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
                     onChange={async (e) => {
                       if (!e.target.value) return;
                       if (confirm(`Confermi riassegnazione a ${e.target.value}?`)) {
-                        await handleStatusUpdate(repair.status, {
+                        await service.updateRepairFields(repair.id, {
                           assignedTo: e.target.value,
                           assignmentHistory: [
                             ...(repair.assignmentHistory || []),
@@ -3059,6 +3061,7 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
                           ]
                         });
                         setIsReassigning(false);
+                        handleReload();
                         load();
                       }
                     }}
