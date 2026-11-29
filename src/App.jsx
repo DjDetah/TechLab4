@@ -16,7 +16,7 @@ import { initializeApp } from "firebase/app";
 import {
   doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, getFirestore,
   query, orderBy, where, serverTimestamp, arrayUnion, arrayRemove, deleteDoc, writeBatch, increment,
-  getCountFromServer, limit as firestoreLimit, startAfter, documentId, Timestamp, and, or
+  getCountFromServer, limit as firestoreLimit, startAfter, documentId, Timestamp, and, or, runTransaction
 } from "firebase/firestore";
 import {
   getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged
@@ -27,6 +27,7 @@ import { jsPDF } from "jspdf";
 import { toPng } from "html-to-image";
 import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
 import { buildRepairFieldPatch } from './repairFieldUpdates.js';
+import { assertStatusTransition, getProcessDateFields, isRepairClosed, evaluateIdentityCollision } from './repairWorkflowRules.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
 import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
@@ -75,19 +76,24 @@ function downloadCsvText(csv, filename) {
 }
 
 // --- FIREBASE SETUP ---
+// QA-ONLY BRANCH: never connect previews to the operational TechLab Firestore.
+// A dedicated TEST Firebase project must be configured with Vite env variables.
 const firebaseConfig = {
-  apiKey: "AIzaSyB6R3IDtiAlHkdrLSEQnjB3xQbxxLX_5wE",
-  authDomain: "techlab-ab141.firebaseapp.com",
-  projectId: "techlab-ab141",
-  storageBucket: "techlab-ab141.firebasestorage.app",
-  messagingSenderId: "50599339374",
-  appId: "1:50599339374:web:442d7c8eb23bf610638d7f"
+  apiKey: import.meta.env.VITE_QA_FIREBASE_API_KEY || '',
+  authDomain: import.meta.env.VITE_QA_FIREBASE_AUTH_DOMAIN || '',
+  projectId: import.meta.env.VITE_QA_FIREBASE_PROJECT_ID || '',
+  storageBucket: import.meta.env.VITE_QA_FIREBASE_STORAGE_BUCKET || '',
+  messagingSenderId: import.meta.env.VITE_QA_FIREBASE_MESSAGING_SENDER_ID || '',
+  appId: import.meta.env.VITE_QA_FIREBASE_APP_ID || ''
 };
+const QA_FIREBASE_READY = firebaseConfig.apiKey.length > 20 &&
+  Boolean(firebaseConfig.authDomain && firebaseConfig.appId && firebaseConfig.projectId) &&
+  firebaseConfig.projectId !== 'techlab-ab141';
 
 // Initialize Firebase
 let app, db, auth, storage;
 try {
-  if (firebaseConfig.apiKey.length > 20) {
+  if (QA_FIREBASE_READY) {
     app = initializeApp(firebaseConfig);
     db = getFirestore(app);
     auth = getAuth(app);
@@ -108,9 +114,9 @@ const STATUS_FLOW = {
   'Attesa Parti': { next: 'In Lavorazione', color: 'bg-orange-100 text-orange-800' },
   'In RMA': { next: 'Rientro RMA', color: 'bg-pink-100 text-pink-800' },
   'Rientro RMA': { next: 'In Lavorazione', color: 'bg-indigo-100 text-indigo-800' },
-  'Riparato': { next: 'Spedito', color: 'bg-emerald-100 text-emerald-800' },
+  'Riparato': { color: 'bg-emerald-100 text-emerald-800' },
   'Reso': { color: 'bg-slate-700 text-white' },
-  'Spedito': { color: 'bg-gray-100 text-gray-800' }
+  'Spedito': { color: 'bg-gray-100 text-gray-800' } // solo storico legacy
 };
 
 const ALL_STATUSES = Object.keys(STATUS_FLOW);
@@ -230,6 +236,7 @@ class RepairService {
       dateIn: dateToStr(data.dateIn),
       dateStart: dateToStr(data.dateStart),
       dateOut: dateToStr(data.dateOut),
+      dateShipped: dateToStr(data.dateShipped),
       datePartsMissing: dateToStr(data.datePartsMissing),
       dateResume: dateToStr(data.dateResume),
       dateRmaReturn: dateToStr(data.dateRmaReturn),
@@ -509,53 +516,56 @@ class RepairService {
   }
 
   async updateStatus(id, newStatus, extraData = {}) {
-    const updates = {
-      status: newStatus,
-      lastUpdate: serverTimestamp(),
-      ...extraData
-    };
+    if (!this.useFirebase) throw new Error('QA Firestore non configurato.');
+    const repairRef = doc(db, 'repairs', String(id));
+    const auditRef = doc(collection(db, 'repairs', String(id), 'audit'));
+    const { reason = '', ...extras } = extraData;
+    const actorUid = auth.currentUser?.uid || null;
+    const actorEmail = auth.currentUser?.email || null;
+    return runTransaction(db, async tx => {
+      const snapshot = await tx.get(repairRef);
+      if (!snapshot.exists()) throw new Error('Scheda non trovata.');
+      const current = snapshot.data();
+      if (!assertStatusTransition(current, newStatus, reason)) return { changed: false };
+      const updates = { ...extras, status: newStatus, lastUpdate: serverTimestamp() };
+      for (const field of getProcessDateFields(current, newStatus))
+        updates[field] = serverTimestamp();
+      if (newStatus === 'In RMA' && extras.rmaInfo)
+        updates.rmaInfo = { ...extras.rmaInfo, dateSent: serverTimestamp() };
+      if (newStatus === 'Reso' || newStatus === 'Annullato')
+        updates.closureReason = String(reason).trim();
+      // Compatibility timeline; authoritative clock is stored separately in audit.createdAt.
+      updates.timeline = arrayUnion({
+        status: newStatus, fromStatus: current.status,
+        date: new Date().toISOString(), actorUid, note: String(reason || '')
+      });
+      tx.update(repairRef, updates);
+      tx.set(auditRef, {
+        eventType: 'status-transition', fromStatus: current.status, toStatus: newStatus,
+        actorUid, actorEmail, reason: String(reason || ''), createdAt: serverTimestamp()
+      });
+      return { changed: true };
+    });
+  }
 
-    if (newStatus === 'In Lavorazione') {
-      // If resuming from specific states, track resumption, otherwise it's initial start
-      // We can check previous status but here we just update if it's not set or overwrite?
-      // Let's assume 'dateStart' is initial. We might want 'dateResume' if coming from a pause.
-      // For simplicity: if dateStart exists, this is a resume? No, complex.
-      // Let's just update 'dateStart' only if undefined, or track 'dateResume' if we can.
-      // Current logic: updates.dateStart = serverTimestamp() overrides it every time.
-      // Better:
-      // if (!current.dateStart) updates.dateStart = ... (requires get)
-      // For now, let's just stick to the requested fields:
-      // "data in cui viene ripresa la lavorazione dopo il ricevimento parti" implies a specific field.
-    }
-
-    // Explicit requested timestamps
-    if (newStatus === 'Attesa Parti') updates.datePartsMissing = serverTimestamp();
-    if (newStatus === 'In Lavorazione') {
-      // We don't know the previous status here easily without a read.
-      // Ideally we'd read first or trust the UI to pass 'resuming' flag.
-      // Let's rely on simple overwrites for 'dateResume' if we want to track latest resume.
-      updates.dateResume = serverTimestamp();
-      // Note: this will update on every "In Lavorazione".
-      // To only set it if previously "Attesa Parti", we need the previous state.
-      // For V2.1 simplicity: we will overwrite 'dateResume' = NOW whenever status becomes In Lavorazione.
-      // Initial start also sets 'dateStart'.
-      updates.dateStart = serverTimestamp(); // Keep existing behavior for "Start"
-    }
-    if (newStatus === 'Rientro RMA') updates.dateRmaReturn = serverTimestamp();
-    if (newStatus === 'Riparato' || newStatus === 'Spedito') updates.dateOut = serverTimestamp();
-
-    // Timeline tracking for KPI
-    updates.timeline = arrayUnion({ status: newStatus, date: new Date().toISOString() });
-
-    if (Object.prototype.hasOwnProperty.call(extraData, 'tag')) {
-      updates.tagNormalized = canonicalTag(extraData.tag);
-    }
-    if (Object.prototype.hasOwnProperty.call(extraData, 'serial')) {
-      updates.serialNormalized = canonicalTag(extraData.serial);
-    }
-    if (this.useFirebase) {
-      await updateDoc(doc(db, "repairs", id), updates);
-    }
+  async shipRepair(id) {
+    if (!this.useFirebase) throw new Error('QA Firestore non configurato.');
+    const repairRef = doc(db, 'repairs', String(id));
+    const auditRef = doc(collection(db, 'repairs', String(id), 'audit'));
+    return runTransaction(db, async tx => {
+      const snapshot = await tx.get(repairRef);
+      if (!snapshot.exists()) throw new Error('Scheda non trovata.');
+      const current = snapshot.data();
+      if (current.status !== 'Riparato')
+        throw new Error('Solo un apparato Riparato può essere spedito.');
+      if (current.dateShipped) return { changed: false };
+      tx.update(repairRef, { dateShipped: serverTimestamp(), lastUpdate: serverTimestamp() });
+      tx.set(auditRef, {
+        eventType: 'shipment', status: 'Riparato', actorUid: auth.currentUser?.uid || null,
+        actorEmail: auth.currentUser?.email || null, createdAt: serverTimestamp()
+      });
+      return { changed: true };
+    });
   }
 
   async updateParts(id, parts) {
@@ -1189,6 +1199,15 @@ export default function App() {
     else document.documentElement.classList.remove('dark');
   }, [darkMode]);
 
+  if (!QA_FIREBASE_READY) return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white p-8">
+      <div className="max-w-xl space-y-4 rounded-xl border border-orange-500/50 p-8">
+        <h1 className="text-2xl font-bold">TechLab · Ambiente di collaudo isolato</h1>
+        <p>Connessione bloccata: configura un progetto Firebase di TEST nelle variabili VITE_QA_FIREBASE_*.</p>
+        <p className="text-sm text-orange-300">La branch QA non può collegarsi al progetto operativo techlab-ab141.</p>
+      </div>
+    </div>
+  );
   if (loading) return <div className="h-screen flex items-center justify-center">Caricamento...</div>;
   if (!user) return <AuthScreen onLogin={() => { }} />;
 
@@ -1403,7 +1422,7 @@ const MainContent = ({ slaConfig, updateSLA, assignRules, updateAssignRules, mas
   if (view === 'table') return <OperatorTable onAdd={() => setView('new')} onSelect={(r) => { setSelectedRepair(r); setView('detail'); }} slaConfig={slaConfig} masterData={masterData} />;
 
   // Pass masterData (settings) to views
-  if (view === 'new') return <NewRepairForm settings={masterData} onCancel={() => setView('table')} onSuccess={() => setView('table')} assignRules={assignRules} masterData={masterData} />;
+  if (view === 'new') return <NewRepairForm settings={masterData} onCancel={() => setView('table')} onSuccess={() => setView('table')} onExisting={(r) => { setSelectedRepair(r); setView('detail'); }} assignRules={assignRules} masterData={masterData} />;
 
   if (view === 'detail') return <RepairDetailView repair={selectedRepair} settings={masterData} onClose={() => { setSelectedRepair(null); setView('table'); }} load={() => { }} masterData={masterData} onUpdateMasterData={updateMasterData} />;
 
@@ -2433,12 +2452,17 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
   const handleStatusUpdate = async (newStatus, extra = {}) => {
     // No workflow transition, no new timeline event. Other edits use updateRepairFields.
     if (newStatus === repair.status) return;
+    try {
     // V4.1 GRAB LOGIC:
     // If starting work ('In Lavorazione') and nobody is assigned, assign to current user.
     if (newStatus === 'In Lavorazione' && !repair.assignedTo) {
       // V4.1: Use Username if available
       extra.assignedTo = profile?.username || profile?.name || profile?.email || 'Tecnico';
     }
+
+    // The state transition must succeed before XP and inventory side effects.
+    const statusResult = await service.updateStatus(repair.id, newStatus, extra);
+    if (!statusResult?.changed) return;
 
     // V5.1 CLAIM DECREMENT
     if (newStatus === 'Riparato' && repair.missingParts && repair.missingParts.length > 0) {
@@ -2465,9 +2489,12 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
       setTimeout(() => refreshProfile(), 500); // Async sync context
     }
 
-    await service.updateStatus(repair.id, newStatus, extra);
     setRmaMode(false);
-    handleReload();
+    await handleReload();
+    } catch (error) {
+      console.error('Cambio stato non completato:', error);
+      alert(error?.message || 'Impossibile cambiare stato.');
+    }
   };
 
   const saveTechNotes = async () => {
@@ -2486,7 +2513,7 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
   const baseSteps = ['Ingresso', 'Diagnosi', 'In Lavorazione', 'Staging', 'Attesa Parti', repair.status === 'In RMA' || repair.status === 'Rientro RMA' ? 'In RMA' : null];
   if (repair.status === 'Reso') baseSteps.push('Reso');
   else if (repair.status === 'Annullato') baseSteps.push('Annullato');
-  else baseSteps.push('Riparato', 'Spedito');
+  else baseSteps.push('Riparato', ...(repair.status === 'Spedito' ? ['Spedito'] : []));
   const steps = baseSteps.filter(Boolean);
   const currentIdx = steps.indexOf(repair.status === 'Rientro RMA' ? 'In RMA' : repair.status);
 
@@ -2639,7 +2666,8 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
                   { label: "Inizio Lavorazione", date: repair.dateStart },
                   { label: "Attesa Parti", date: repair.datePartsMissing, highlight: true },
                   { label: "Ripresa Lavorazione", date: repair.dateResume },
-                  { label: "Uscita", date: repair.dateOut },
+                  { label: "Riparazione completata", date: repair.dateOut },
+                  { label: "Spedizione", date: repair.dateShipped },
                 ];
                 if (repair.rmaInfo) {
                   events.push({ label: "Spedito RMA", date: repair.rmaInfo.dateSent, highlight: true, sub: `Presso: ${repair.rmaInfo.serviceName}` });
@@ -2920,11 +2948,11 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
                   </button>
                   <button
                     onClick={() => {
-                      if (confirm('Sei sicuro di voler contrassegnare questo asset come RESO (Non riparabile / Ritirato)? L\'operazione fermerà le metriche e non produrrà alcun punteggio XP.')) {
-                        handleStatusUpdate('Reso');
-                      }
+                      const reason = window.prompt('Motivazione obbligatoria del Reso:');
+                      if (reason?.trim()) handleStatusUpdate('Reso', { reason: reason.trim() });
                     }}
-                    className="text-xs font-bold text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:underline px-2 py-1 flex items-center gap-1 transition-colors"
+                    disabled={isRepairClosed(repair)}
+                    className="text-xs font-bold text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:underline px-2 py-1 flex items-center gap-1 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <RotateCcw size={14} /> Segna come Reso
                   </button>
@@ -2933,9 +2961,8 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
                 {(repair.status === 'Ingresso' || repair.status === 'Diagnosi') && (
                   <button
                     onClick={() => {
-                      if (confirm('Sei sicuro di voler ANNULLARE questa riparazione?')) {
-                        handleStatusUpdate('Annullato');
-                      }
+                      const reason = window.prompt('Motivazione obbligatoria dell\'annullamento:');
+                      if (reason?.trim()) handleStatusUpdate('Annullato', { reason: reason.trim() });
                     }}
                     className="text-xs text-red-400 hover:text-red-600 hover:underline px-2 py-1"
                   >
@@ -3001,7 +3028,12 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
               )}
               {repair.status === 'In RMA' && <ActionButton label="Registra Rientro da RMA" onClick={() => handleStatusUpdate('Rientro RMA')} primary />}
               {repair.status === 'Rientro RMA' && <ActionButton label="Riprendi Lavorazione" onClick={() => handleStatusUpdate('In Lavorazione')} />}
-              {repair.status === 'Riparato' && canEditPriority && <ActionButton label="Spedisci al Cliente" onClick={() => handleStatusUpdate('Spedito')} primary />}
+              {repair.status === 'Riparato' && canEditPriority && !repair.dateShipped && (
+                <ActionButton label="Spedisci al Cliente" onClick={async () => {
+                  try { await service.shipRepair(repair.id); await handleReload(); }
+                  catch (err) { alert(err?.message || 'Spedizione non registrata.'); }
+                }} primary />
+              )}
             </div>
           </div>
         </div>
@@ -4028,7 +4060,7 @@ function InventoryView({ masterData, onUpdateMasterData }) {
 
 
 
-function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
+function NewRepairForm({ onCancel, onSuccess, onExisting, assignRules, masterData }) {
   const settings = masterData || { categories: [], models: [], suppliers: [], customers: [] }; // settings.models can now be Array OR Object
   const [formData, setFormData] = useState({
     tag: '',
@@ -4044,6 +4076,7 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
 
   const [duplicateAlert, setDuplicateAlert] = useState(null);
   const [duplicateCheckError, setDuplicateCheckError] = useState(false);
+  const [identityReason, setIdentityReason] = useState('');
   const [confirmedReentryTag, setConfirmedReentryTag] = useState(null);
   const [maglaserData, setMaglaserData] = useState(null); // V4.8 Maglaser Verify
 
@@ -4073,9 +4106,10 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
     try {
       const existing = await service.getRepairsByTag(tag);
       setDuplicateCheckError(false);
-      if (existing.length > 0 && confirmedReentryTag !== canonicalTag(tag)) {
-        const sorted = existing.sort((a, b) => new Date(b.dateIn || 0) - new Date(a.dateIn || 0));
-        setDuplicateAlert(sorted[0]);
+      if (existing.length > 0) {
+        const sorted = [...existing].sort((a, b) => new Date(b.dateIn || 0) - new Date(a.dateIn || 0));
+        const active = sorted.find(r => !isRepairClosed(r));
+        setDuplicateAlert(active || (confirmedReentryTag !== canonicalTag(tag) ? sorted[0] : null));
       } else {
         setDuplicateAlert(null);
       }
@@ -4107,6 +4141,7 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
       setFormData(prev => ({ ...prev, tag: '' }));
       setConfirmedReentryTag(null);
     } else {
+      if (duplicateAlert && !isRepairClosed(duplicateAlert)) return;
       setConfirmedReentryTag(canonicalTag(formData.tag));
     }
     setDuplicateAlert(null);
@@ -4121,6 +4156,24 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
     try {
       // Verify again at save time: blur could have been skipped or still be pending.
       const matches = await service.getRepairsByTag(formData.tag);
+      const existingActive = matches.find(r => !isRepairClosed(r));
+      if (existingActive) {
+        setDuplicateAlert(existingActive);
+        return;
+      }
+      const serialMatches = formData.serial.trim() ? await service.getRepairsBySerial(formData.serial) : [];
+      const collision = evaluateIdentityCollision({ tag: formData.tag, serial: formData.serial, tagMatches: matches, serialMatches });
+      if (collision.activeSerial) {
+        alert('DR-15: il numero di serie è già associato a una lavorazione attiva con un altro TAG. Occorre un responsabile.');
+        return;
+      }
+      if (collision.requiresReason && !identityReason.trim()) {
+        const reason = window.prompt('TAG/seriale differenti dallo storico. Inserisci una motivazione obbligatoria:');
+        if (!reason?.trim()) return;
+        setIdentityReason(reason.trim());
+        alert('Motivazione acquisita. Verifica i dati e premi nuovamente Salva.');
+        return;
+      }
       if (matches.length && confirmedReentryTag !== canonicalTag(formData.tag)) {
         matches.sort((a,b)=>new Date(b.dateIn||0)-new Date(a.dateIn||0));
         setDuplicateAlert(matches[0]);
@@ -4138,6 +4191,7 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
 
     await service.addRepair({
       ...formData,
+      identityReason,
       assignedTo: ''
     });
     onSuccess();
@@ -4180,12 +4234,21 @@ function NewRepairForm({ onCancel, onSuccess, assignRules, masterData }) {
                 >
                   Annulla Inserimento
                 </button>
-                <button
-                  onClick={() => handleDuplicateResolve('continue')}
-                  className="flex-1 py-3 px-4 bg-orange-500 hover:bg-orange-600 text-white font-bold rounded-xl shadow-lg shadow-orange-200 dark:shadow-none transition-colors"
-                >
-                  Continua (Rientro)
-                </button>
+                {isRepairClosed(duplicateAlert) ? (
+                  <button
+                    onClick={() => handleDuplicateResolve('continue')}
+                    className="flex-1 py-3 px-4 bg-orange-500 hover:bg-orange-600 text-white font-bold rounded-xl"
+                  >
+                    Continua (Rientro)
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => onExisting(duplicateAlert)}
+                    className="flex-1 py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl"
+                  >
+                    Apri scheda attiva
+                  </button>
+                )}
               </div>
             </div>
           </div>
