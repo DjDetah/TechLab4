@@ -37,7 +37,7 @@ test('Analytics on Firebase only auto-loads aggregated counts',()=>{
   assert.match(body, /if \(!service\.useFirebase\)/);
   assert.match(body, /getRepairGlobalCounts\(\)/);
   assert.doesNotMatch(body,/service\.getRepairs\(\)\.then\(setRaw\)/);
-  assert.match(body, /parseRepairArchive\(await file\.text\(\)\)/);
+  assert.match(body, /normalizeRepairArchive\(await file\.text\(\)\)/);
 });
 
 test('snapshot never fetches all Firestore repairs to compute metrics',()=>{

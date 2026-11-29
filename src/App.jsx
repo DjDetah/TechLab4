@@ -29,7 +29,9 @@ import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairs
 import { buildRepairFieldPatch } from './repairFieldUpdates.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
-import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, parseRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
+import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
+import { createCompleteRepairsCsv, createCompleteTimelineCsv, countTimelineEvents } from './repairExportUtils.js';
+import { normalizeRepairArchive } from './repairRawExportAdapter.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -59,6 +61,18 @@ const formatDateTime = (dateString, showTime = true) => {
 
   return `${day}/${month}/${year} ${hours}:${minutes}`;
 };
+
+// Browser-only CSV download: avoids fragile data: URIs for large reports.
+function downloadCsvText(csv, filename) {
+  const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 
 // --- FIREBASE SETUP ---
 const firebaseConfig = {
@@ -1617,6 +1631,24 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
     }
   };
 
+  const handleCompleteCsvDownload = kind => {
+    if (profile?.role !== 'manager' || archiveBusy || !repairArchive) return;
+    try {
+      const date = repairArchive.generatedAt.slice(0, 10);
+      if (kind === 'repairs') {
+        downloadCsvText(createCompleteRepairsCsv(repairArchive), 'techlab_lavorazioni_complete_' + date + '.csv');
+        setArchiveProgress('CSV lavorazioni completo: ' + repairArchive.recordCount + ' righe, nessuna lettura Firestore.');
+      } else if (kind === 'timeline') {
+        const count = countTimelineEvents(repairArchive);
+        downloadCsvText(createCompleteTimelineCsv(repairArchive), 'techlab_cronologia_completa_' + date + '.csv');
+        setArchiveProgress('CSV cronologia completa: ' + count + ' eventi, nessuna lettura Firestore.');
+      }
+      setArchiveError('');
+    } catch (error) {
+      setArchiveError(error?.message || 'Impossibile produrre il CSV completo.');
+    }
+  };
+
   const handleLoadRepairArchive = async event => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -1624,7 +1656,7 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
     setRepairArchive(null);
     try {
       if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
-      const parsed = parseRepairArchive(await file.text());
+      const parsed = normalizeRepairArchive(await file.text());
       setRepairArchive(parsed);
       setArchiveProgress(`Archivio importato: ${parsed.recordCount} lavorazioni, acquisito il ${new Date(parsed.generatedAt).toLocaleString('it-IT')}.`);
     } catch (err) {
@@ -1755,7 +1787,7 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
             <p className="text-sm text-gray-600 dark:text-slate-300">
               Solo su comando esplicito: conteggio preventivo, pagine da 200 record, massimo 6.000 lavorazioni,
               verifica finale. L'operazione consuma letture Firestore; non viene eseguita all'apertura della pagina.
-              Scarica un JSON completo per Analytics e Snapshot. Evita di condividerlo: può contenere informazioni riservate.
+              Scarica il JSON completo per Analytics e Snapshot. Dal file già acquisito puoi ottenere i CSV delle lavorazioni e della cronologia senza nuove letture Firestore. Le foto rimangono nel JSON, non nei CSV. Evita di condividere dati riservati.
             </p>
             <div className="flex flex-wrap items-center gap-3">
               <button type="button" disabled={archiveBusy} onClick={handleExportRepairArchive}
@@ -1765,9 +1797,19 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
               {archiveBusy && <button type="button" onClick={() => { archiveCancelled.current = true; }}
                 className="btn bg-amber-100 text-amber-800">Interrompi dopo questa pagina</button>}
               <label className="btn bg-slate-100 dark:bg-slate-700 cursor-pointer">
-                <Upload size={18} /> Carica archivio JSON esistente
+                <Upload size={18} /> Carica JSON completo (RAW o applicativo)
                 <input type="file" accept=".json,application/json" className="hidden" onChange={handleLoadRepairArchive} />
               </label>
+              <button type="button" disabled={archiveBusy || !repairArchive}
+                onClick={() => handleCompleteCsvDownload('repairs')}
+                className="btn bg-slate-100 dark:bg-slate-700 disabled:opacity-50">
+                <Download size={18} /> CSV lavorazioni completo
+              </button>
+              <button type="button" disabled={archiveBusy || !repairArchive}
+                onClick={() => handleCompleteCsvDownload('timeline')}
+                className="btn bg-slate-100 dark:bg-slate-700 disabled:opacity-50">
+                <Download size={18} /> CSV cronologia completa
+              </button>
             </div>
             {archiveProgress && <p className="text-xs text-slate-500" aria-live="polite">{archiveProgress}</p>}
             {archiveError && <p className="text-sm text-red-600" role="alert">{archiveError}</p>}
@@ -3413,18 +3455,9 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
       ].map(escape).join(';');
     });
 
-    const csvContent = "data:text/csv;charset=utf-8,\uFEFF"
-      + headers.join(';') + "\n"
-      + rows.join("\n");
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
+    const csvContent = '\uFEFF' + [headers.map(escape).join(';'), ...rows].join('\r\n');
     const nowStr = formatDateTime(new Date().toISOString(), true).replace(/[\s/:]/g, '_');
-    link.setAttribute("download", `techlab_dashboard_pagina_${pageNumber}_${nowStr}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsvText(csvContent, 'techlab_dashboard_pagina_' + pageNumber + '_' + nowStr + '.csv');
   };
 
   return (
@@ -3704,7 +3737,7 @@ function InventoryView({ masterData, onUpdateMasterData }) {
     setUsedPartsArchive(null);
     try {
       if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
-      const archive = parseRepairArchive(await file.text());
+      const archive = normalizeRepairArchive(await file.text());
       setUsedPartsArchive(archive);
     } catch (err) { setUsedPartsError(err?.message || 'Errore archivio'); }
     finally { event.target.value = ''; }
@@ -4480,7 +4513,7 @@ function KPIView({ masterData }) {
     setImportError('');
     try {
       if (file.size > 30 * 1024 * 1024) throw new Error('Archivio oltre 30 MB.');
-      const archive = parseRepairArchive(await file.text());
+      const archive = normalizeRepairArchive(await file.text());
       setRaw(archive.repairs);
       setArchiveInfo(archive);
       setFullArchiveLoaded(true);
@@ -4722,18 +4755,9 @@ function KPIView({ masterData }) {
       r.timeline && r.timeline.length > 0 ? r.timeline.map(t => `${t.status} (${formatDateTime(t.date, true)})`).join(' -> ') : ''
     ].map(escape).join(';'));
 
-    const csvContent = "data:text/csv;charset=utf-8,\uFEFF"
-      + [headers.map(escape).join(';'), ...rows].join('\n');
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    // Use formatDateTime for filename (YYYYMMDD_HHmm)
+    const csvContent = '\uFEFF' + [headers.map(escape).join(';'), ...rows].join('\r\n');
     const nowStr = formatDateTime(new Date().toISOString(), true).replace(/[\s/:]/g, '_');
-    link.setAttribute("download", `techlab_export_${nowStr}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsvText(csvContent, 'techlab_export_' + nowStr + '.csv');
   };
 
   // No analytics chart or CSV may represent a sample as the full laboratory.
