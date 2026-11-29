@@ -26,6 +26,7 @@ import Papa from 'papaparse'; // V4.8 Maglaser Import
 import { jsPDF } from "jspdf";
 import { toPng } from "html-to-image";
 import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairsById } from './repairQueryHelpers.js';
+import { buildRepairFieldPatch } from './repairFieldUpdates.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
 import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, parseRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
@@ -480,6 +481,17 @@ class RepairService {
     }
     // LocalStorage logic omitted for brevity in V2
     return newRepair;
+  }
+
+  // Edits to ordinary metadata must never change workflow dates or timeline.
+  async updateRepairFields(id, fields) {
+    const patch = buildRepairFieldPatch(fields);
+    if (this.useFirebase) {
+      await updateDoc(doc(db, "repairs", id), {
+        ...patch,
+        lastUpdate: serverTimestamp()
+      });
+    }
   }
 
   async updateStatus(id, newStatus, extraData = {}) {
@@ -2301,7 +2313,7 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
       const changeNote = `[${now}]: ${user}, "ha modificato il tag da": ${oldTag} a: ${editedTag}`;
       const updatedNotes = techNotes ? `${techNotes}\n\n${changeNote}` : changeNote;
       
-      await service.updateStatus(repair.id, repair.status, { 
+      await service.updateRepairFields(repair.id, { 
         tag: editedTag,
         techNotes: updatedNotes
       });
@@ -2313,13 +2325,13 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
 
   const handleToggleTemplate = async () => {
     const newTemplate = !repair.template;
-    await service.updateStatus(repair.id, repair.status, { template: newTemplate });
+    await service.updateRepairFields(repair.id, { template: newTemplate });
     setRepair(prev => ({ ...prev, template: newTemplate }));
   };
 
   const handleSaveSerial = async () => {
     if (editedSerial !== repair.serial) {
-      await service.updateStatus(repair.id, repair.status, { serial: editedSerial });
+      await service.updateRepairFields(repair.id, { serial: editedSerial });
       setRepair(prev => ({ ...prev, serial: editedSerial }));
     }
     setIsEditingSerial(false);
@@ -2415,12 +2427,12 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
   };
 
   const saveTechNotes = async () => {
-    await service.updateStatus(repair.id, repair.status, { techNotes });
+    await service.updateRepairFields(repair.id, { techNotes });
     // Optional: toast notification
   };
 
   const togglePriority = async () => {
-    await service.updateStatus(repair.id, repair.status, { priorityClaim: !repair.priorityClaim });
+    await service.updateRepairFields(repair.id, { priorityClaim: !repair.priorityClaim });
     handleReload();
   };
 
@@ -2716,7 +2728,7 @@ function RepairDetailView({ repair: initialRepair, onClose, load, masterData, on
                                   // Update Repair
                                   const newRepair = { ...repair, replacedParts: newUsed };
                                   setRepair(newRepair);
-                                  await service.updateStatus(repair.id, repair.status, { replacedParts: newUsed });
+                                  await service.updateRepairFields(repair.id, { replacedParts: newUsed });
 
                                   // Update Inventory Stock
                                   const delta = checked ? -1 : 1; // If checked, quantity decreases; if unchecked, quantity increases
