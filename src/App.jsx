@@ -29,8 +29,9 @@ import { canonicalTag, legacyTagVariants, matchTagCaseInsensitive, uniqueRepairs
 import { buildRepairFieldPatch } from './repairFieldUpdates.js';
 import { REPAIR_PAGE_SIZE, normalizedPageSize, repairQueryPlan, localDayWindow, pageLabel } from './repairPagingUtils.js';
 import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repairReadSafety.js';
-import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, parseRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
+import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
 import { createCompleteRepairsCsv, createCompleteTimelineCsv, countTimelineEvents } from './repairExportUtils.js';
+import { normalizeRepairArchive } from './repairRawExportAdapter.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -1655,7 +1656,7 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
     setRepairArchive(null);
     try {
       if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
-      const parsed = parseRepairArchive(await file.text());
+      const parsed = normalizeRepairArchive(await file.text());
       setRepairArchive(parsed);
       setArchiveProgress(`Archivio importato: ${parsed.recordCount} lavorazioni, acquisito il ${new Date(parsed.generatedAt).toLocaleString('it-IT')}.`);
     } catch (err) {
@@ -1796,7 +1797,7 @@ function SettingsView({ slaConfig, onUpdate, assignRules, onUpdateRules, masterD
               {archiveBusy && <button type="button" onClick={() => { archiveCancelled.current = true; }}
                 className="btn bg-amber-100 text-amber-800">Interrompi dopo questa pagina</button>}
               <label className="btn bg-slate-100 dark:bg-slate-700 cursor-pointer">
-                <Upload size={18} /> Carica archivio JSON esistente
+                <Upload size={18} /> Carica JSON completo (RAW o applicativo)
                 <input type="file" accept=".json,application/json" className="hidden" onChange={handleLoadRepairArchive} />
               </label>
               <button type="button" disabled={archiveBusy || !repairArchive}
@@ -3736,7 +3737,7 @@ function InventoryView({ masterData, onUpdateMasterData }) {
     setUsedPartsArchive(null);
     try {
       if (file.size > 30 * 1024 * 1024) throw new Error('File maggiore di 30 MB.');
-      const archive = parseRepairArchive(await file.text());
+      const archive = normalizeRepairArchive(await file.text());
       setUsedPartsArchive(archive);
     } catch (err) { setUsedPartsError(err?.message || 'Errore archivio'); }
     finally { event.target.value = ''; }
@@ -4512,7 +4513,7 @@ function KPIView({ masterData }) {
     setImportError('');
     try {
       if (file.size > 30 * 1024 * 1024) throw new Error('Archivio oltre 30 MB.');
-      const archive = parseRepairArchive(await file.text());
+      const archive = normalizeRepairArchive(await file.text());
       setRaw(archive.repairs);
       setArchiveInfo(archive);
       setFullArchiveLoaded(true);
