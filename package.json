@@ -8,7 +8,7 @@
     "build": "npm run test:offline && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:offline": "node --test tests/repairQueryHelpers.test.js tests/repairPagingUtils.test.js tests/repairReadSafety.test.js tests/repairArchiveUtils.test.js tests/firestoreReadGuard.test.js tests/repairMetricProjection.test.js"
+    "test:offline": "node --test tests/repairQueryHelpers.test.js tests/repairPagingUtils.test.js tests/repairReadSafety.test.js tests/repairArchiveUtils.test.js tests/firestoreReadGuard.test.js tests/repairMetricProjection.test.js tests/repairFieldUpdates.test.js"
   },
   "dependencies": {
     "clsx": "^2.1.1",
