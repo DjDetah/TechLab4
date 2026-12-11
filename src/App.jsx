@@ -32,6 +32,7 @@ import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repai
 import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
 import { createCompleteRepairsCsv, createCompleteTimelineCsv, countTimelineEvents } from './repairExportUtils.js';
 import { normalizeRepairArchive } from './repairRawExportAdapter.js';
+import { createTotalBacklogCsv } from './repairBacklogExport.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -3233,7 +3234,12 @@ const StatusCard = ({ label, count, variant, icon: Icon, onClick, isActive }) =>
 // --- FEATURES: DATA TABLE (Optimized for High Volume) ---
 
 function OperatorTable({ onAdd, onSelect, slaConfig }) {
+  const { profile } = useContext(AuthContext);
   const [repairs, setRepairs] = useState([]);
+  const [backlogExportBusy, setBacklogExportBusy] = useState(false);
+  const [backlogExportMessage, setBacklogExportMessage] = useState('');
+  const [backlogExportError, setBacklogExportError] = useState('');
+  const backlogExportCancelled = useRef(false);
   const [filter, setFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState(null);
   const [sortConfig, setSortConfig] = useState({key:'dateIn', direction:'desc'});
@@ -3405,6 +3411,51 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
       console.error('Ricerca esatta archivio:',err);
       setExactError(err?.message || 'Ricerca non riuscita');
     }finally{setExactLoading(false);}
+  };
+
+  const downloadTotalBacklog = async () => {
+    if (profile?.role !== 'manager' || backlogExportBusy) return;
+    if (!window.confirm(
+      'Scaricare il BACKLOG TOTALE (tutte le lavorazioni non concluse)? ' +
+      'Il sistema controllerà il numero totale e leggerà una sola volta fino a 6.000 lavorazioni ' +
+      'in pagine da 200: questa operazione consuma quota Firestore. ' +
+      'Il CSV contiene dati operativi riservati. Procedere?'
+    )) return;
+    backlogExportCancelled.current = false;
+    setBacklogExportBusy(true);
+    setBacklogExportError('');
+    setBacklogExportMessage('Controllo archivio e avvio estrazione...');
+    try {
+      // Manual, capped, counted and paginated: no automatic full scans.
+      const source = await service.exportRepairArchive({
+        onProgress: (done, total) => setBacklogExportMessage(
+          'Lavorazioni lette: ' + done + ' / ' + total
+        ),
+        shouldCancel: () => backlogExportCancelled.current
+      });
+      if (backlogExportCancelled.current) throw new Error('Estrazione annullata.');
+      const { csv, backlogRecordCount, sourceRecordCount, unknownStatuses } = createTotalBacklogCsv(source);
+      if (backlogRecordCount === 0) {
+        setBacklogExportMessage('Nessuna lavorazione aperta (' + sourceRecordCount + ' record verificati).');
+        return;
+      }
+      const filenameStamp = source.generatedAt.replace(/\D/g, '').slice(0, 14);
+      downloadCsvText(csv, 'techlab_backlog_totale_' + filenameStamp + '.csv');
+      const issue = unknownStatuses.length
+        ? ' Attenzione: presenti stati non riconosciuti: ' + unknownStatuses.join(', ') + '.'
+        : '';
+      setBacklogExportMessage(
+        'Backlog scaricato: ' + backlogRecordCount +
+        ' lavorazioni aperte su ' + sourceRecordCount +
+        ' record. Acquisizione: ' + new Date(source.generatedAt).toLocaleString('it-IT') + '.' + issue
+      );
+    } catch (error) {
+      console.error('Download backlog totale non riuscito:', error);
+      setBacklogExportError(error?.message || 'Impossibile scaricare il backlog totale.');
+      setBacklogExportMessage('');
+    } finally {
+      setBacklogExportBusy(false);
+    }
   };
 
   const downloadFilteredCSV = () => {
@@ -3589,13 +3640,23 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             onChange={(e) => setFilter(e.target.value)}
           />
         </div>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap items-center justify-end gap-3">
           <button onClick={loadData} className="p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-slate-700 rounded-lg transition-colors" title="Aggiorna">
             <div className="flex items-center gap-2"><div className={`w-2 h-2 rounded-full ${loading ? 'bg-indigo-500 animate-pulse' : 'bg-green-500'}`} /> Reload</div>
           </button>
           <button onClick={downloadFilteredCSV} className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-emerald-600 text-white rounded-lg shadow-md shadow-emerald-200 dark:shadow-none hover:bg-emerald-700 transition-colors">
             <Download size={18} /> CSV pagina
           </button>
+          <button type="button" onClick={downloadTotalBacklog}
+            disabled={backlogExportBusy || profile?.role !== 'manager'}
+            title={profile?.role !== 'manager' ? 'Riservato al ruolo Manager' : 'Scarica tutte le lavorazioni ancora aperte, senza limitazioni di pagina'}
+            className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-teal-700 text-white rounded-lg shadow-md hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-40 transition-colors">
+            <Download size={18} /> {backlogExportBusy ? 'Estrazione...' : 'Scarica backlog totale'}
+          </button>
+          {backlogExportBusy && <button type="button" onClick={() => { backlogExportCancelled.current = true; }}
+            className="px-3 py-2 rounded-lg text-sm font-semibold bg-amber-100 text-amber-900">
+            Interrompi
+          </button>}
           <button onClick={onAdd} className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-indigo-600 text-white rounded-lg shadow-md shadow-indigo-200 dark:shadow-none hover:bg-indigo-700 transition-colors">
             <Plus size={18} /> Nuovo Ingresso
           </button>
@@ -3605,9 +3666,12 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
 
       <div className="text-xs text-slate-500 dark:text-slate-400 px-1">
         {pageLabel({page:pageNumber,shown:repairs.length,hasNext})}.
-        Ricerca testuale, CSV e ordinamenti diversi dalla data si applicano solo a questa pagina.
-        Il filtro per stato, Urgenti e Rip. Oggi viene eseguito sul database.
+        Ricerca testuale, CSV pagina e ordinamenti diversi dalla data si applicano solo a questa pagina.
+        Scarica backlog totale include invece tutte le lavorazioni aperte, indipendentemente da filtri e paginazione;
+        richiede il ruolo Manager e una lettura esplicita controllata del database.
       </div>
+      {backlogExportMessage && <div role="status" aria-live="polite" className="text-xs text-teal-700 dark:text-teal-300 px-1">{backlogExportMessage}</div>}
+      {backlogExportError && <div role="alert" className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">{backlogExportError}</div>}
       {loadError && (
         <div role="alert" className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-lg text-sm">
           {loadError}
