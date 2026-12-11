@@ -32,6 +32,7 @@ import { MOBILE_PAGE_SIZE, mobileIdentities, mergeMobileWorklist } from './repai
 import { REPAIR_ARCHIVE_PAGE_SIZE, REPAIR_ARCHIVE_MAX_DOCUMENTS, assertRepairArchiveBudget, createRepairArchive, archiveAgeMinutes } from './repairArchiveUtils.js';
 import { createCompleteRepairsCsv, createCompleteTimelineCsv, countTimelineEvents } from './repairExportUtils.js';
 import { normalizeRepairArchive } from './repairRawExportAdapter.js';
+import { createTotalBacklogCsv } from './repairBacklogExport.js';
 
 // --- GLOBAL DATE FORMATTER (V4.7) ---
 const formatDateTime = (dateString, showTime = true) => {
@@ -3233,7 +3234,12 @@ const StatusCard = ({ label, count, variant, icon: Icon, onClick, isActive }) =>
 // --- FEATURES: DATA TABLE (Optimized for High Volume) ---
 
 function OperatorTable({ onAdd, onSelect, slaConfig }) {
+  const { profile } = useContext(AuthContext);
   const [repairs, setRepairs] = useState([]);
+  const [backlogExportBusy, setBacklogExportBusy] = useState(false);
+  const [backlogExportMessage, setBacklogExportMessage] = useState('');
+  const [backlogExportError, setBacklogExportError] = useState('');
+  const backlogExportCancelled = useRef(false);
   const [filter, setFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState(null);
   const [sortConfig, setSortConfig] = useState({key:'dateIn', direction:'desc'});
