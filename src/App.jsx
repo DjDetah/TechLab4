@@ -3413,6 +3413,51 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
     }finally{setExactLoading(false);}
   };
 
+  const downloadTotalBacklog = async () => {
+    if (profile?.role !== 'manager' || backlogExportBusy) return;
+    if (!window.confirm(
+      'Scaricare il BACKLOG TOTALE (tutte le lavorazioni non concluse)? ' +
+      'Il sistema controllerà il numero totale e leggerà una sola volta fino a 6.000 lavorazioni ' +
+      'in pagine da 200: questa operazione consuma quota Firestore. ' +
+      'Il CSV contiene dati operativi riservati. Procedere?'
+    )) return;
+    backlogExportCancelled.current = false;
+    setBacklogExportBusy(true);
+    setBacklogExportError('');
+    setBacklogExportMessage('Controllo archivio e avvio estrazione...');
+    try {
+      // Manual, capped, counted and paginated: no automatic full scans.
+      const source = await service.exportRepairArchive({
+        onProgress: (done, total) => setBacklogExportMessage(
+          'Lavorazioni lette: ' + done + ' / ' + total
+        ),
+        shouldCancel: () => backlogExportCancelled.current
+      });
+      if (backlogExportCancelled.current) throw new Error('Estrazione annullata.');
+      const { csv, backlogRecordCount, sourceRecordCount, unknownStatuses } = createTotalBacklogCsv(source);
+      if (backlogRecordCount === 0) {
+        setBacklogExportMessage('Nessuna lavorazione aperta (' + sourceRecordCount + ' record verificati).');
+        return;
+      }
+      const filenameStamp = source.generatedAt.replace(/\D/g, '').slice(0, 14);
+      downloadCsvText(csv, 'techlab_backlog_totale_' + filenameStamp + '.csv');
+      const issue = unknownStatuses.length
+        ? ' Attenzione: presenti stati non riconosciuti: ' + unknownStatuses.join(', ') + '.'
+        : '';
+      setBacklogExportMessage(
+        'Backlog scaricato: ' + backlogRecordCount +
+        ' lavorazioni aperte su ' + sourceRecordCount +
+        ' record. Acquisizione: ' + new Date(source.generatedAt).toLocaleString('it-IT') + '.' + issue
+      );
+    } catch (error) {
+      console.error('Download backlog totale non riuscito:', error);
+      setBacklogExportError(error?.message || 'Impossibile scaricare il backlog totale.');
+      setBacklogExportMessage('');
+    } finally {
+      setBacklogExportBusy(false);
+    }
+  };
+
   const downloadFilteredCSV = () => {
     if (sortedRepairs.length === 0) return alert('Nessun dato da esportare!');
 
