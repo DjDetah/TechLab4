@@ -18,15 +18,19 @@ export const COMPLETE_TIMELINE_HEADERS = Object.freeze([
   'Data Evento UTC', 'Dettagli Evento JSON'
 ]);
 
-function csvCell(value) {
-  const text = value == null ? '' : String(value);
+function csvCell(value, spreadsheetSafe = false) {
+  const original = value == null ? '' : String(value);
+  // Prevent formulas in a CSV being evaluated when opened in Excel.
+  // This changes only the exported CSV display, never original Firestore data.
+  const text = spreadsheetSafe && /^[\\s\\u0000-\\u001f]*[=+\\-@]/.test(original)
+    ? "'" + original : original;
   return '"' + text.replace(/"/g, '""') + '"';
 }
-function createCsv(headers, rows) {
-  const lines = [headers.map(csvCell).join(';')];
+function createCsv(headers, rows, { spreadsheetSafe = false } = {}) {
+  const lines = [headers.map(value => csvCell(value, spreadsheetSafe)).join(';')];
   for (const row of rows) {
     if (row.length !== headers.length) throw new Error('CSV: numero colonne non coerente.');
-    lines.push(row.map(csvCell).join(';'));
+    lines.push(row.map(value => csvCell(value, spreadsheetSafe)).join(';'));
   }
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
@@ -52,7 +56,7 @@ function completeRows(archive) {
   return parseRepairArchive(archive).repairs;
 }
 
-export function createCompleteRepairsCsv(archive) {
+export function createCompleteRepairsCsv(archive, options = {}) {
   const repairs = completeRows(archive);
   return createCsv(COMPLETE_REPAIR_HEADERS, repairs.map(repair => {
     const timeline = timelineOf(repair);
@@ -70,7 +74,7 @@ export function createCompleteRepairsCsv(archive) {
       nestedJson(repair.rmaInfo), nestedJson(repair.staging),
       timeline.map(event => String(event?.status || '') + ' (' + isoTimestamp(event?.date) + ')').join(' -> ')
     ];
-  }));
+  }), options);
 }
 
 export function createCompleteTimelineCsv(archive) {
