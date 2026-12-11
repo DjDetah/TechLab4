@@ -22,7 +22,7 @@ function csvCell(value, spreadsheetSafe = false) {
   const original = value == null ? '' : String(value);
   // Prevent formulas in a CSV being evaluated when opened in Excel.
   // This changes only the exported CSV display, never original Firestore data.
-  const text = spreadsheetSafe && /^[\\s\\u0000-\\u001f]*[=+\\-@]/.test(original)
+  const text = spreadsheetSafe && /^[=+@-]/.test(original.trimStart())
     ? "'" + original : original;
   return '"' + text.replace(/"/g, '""') + '"';
 }
