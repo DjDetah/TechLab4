@@ -3640,13 +3640,23 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
             onChange={(e) => setFilter(e.target.value)}
           />
         </div>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap items-center justify-end gap-3">
           <button onClick={loadData} className="p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-slate-700 rounded-lg transition-colors" title="Aggiorna">
             <div className="flex items-center gap-2"><div className={`w-2 h-2 rounded-full ${loading ? 'bg-indigo-500 animate-pulse' : 'bg-green-500'}`} /> Reload</div>
           </button>
           <button onClick={downloadFilteredCSV} className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-emerald-600 text-white rounded-lg shadow-md shadow-emerald-200 dark:shadow-none hover:bg-emerald-700 transition-colors">
             <Download size={18} /> CSV pagina
           </button>
+          <button type="button" onClick={downloadTotalBacklog}
+            disabled={backlogExportBusy || profile?.role !== 'manager'}
+            title={profile?.role !== 'manager' ? 'Riservato al ruolo Manager' : 'Scarica tutte le lavorazioni ancora aperte, senza limitazioni di pagina'}
+            className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-teal-700 text-white rounded-lg shadow-md hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-40 transition-colors">
+            <Download size={18} /> {backlogExportBusy ? 'Estrazione...' : 'Scarica backlog totale'}
+          </button>
+          {backlogExportBusy && <button type="button" onClick={() => { backlogExportCancelled.current = true; }}
+            className="px-3 py-2 rounded-lg text-sm font-semibold bg-amber-100 text-amber-900">
+            Interrompi
+          </button>}
           <button onClick={onAdd} className="flex items-center gap-2 px-4 py-2 text-sm font-bold bg-indigo-600 text-white rounded-lg shadow-md shadow-indigo-200 dark:shadow-none hover:bg-indigo-700 transition-colors">
             <Plus size={18} /> Nuovo Ingresso
           </button>
@@ -3656,9 +3666,12 @@ function OperatorTable({ onAdd, onSelect, slaConfig }) {
 
       <div className="text-xs text-slate-500 dark:text-slate-400 px-1">
         {pageLabel({page:pageNumber,shown:repairs.length,hasNext})}.
-        Ricerca testuale, CSV e ordinamenti diversi dalla data si applicano solo a questa pagina.
-        Il filtro per stato, Urgenti e Rip. Oggi viene eseguito sul database.
+        Ricerca testuale, CSV pagina e ordinamenti diversi dalla data si applicano solo a questa pagina.
+        Scarica backlog totale include invece tutte le lavorazioni aperte, indipendentemente da filtri e paginazione;
+        richiede il ruolo Manager e una lettura esplicita controllata del database.
       </div>
+      {backlogExportMessage && <div role="status" aria-live="polite" className="text-xs text-teal-700 dark:text-teal-300 px-1">{backlogExportMessage}</div>}
+      {backlogExportError && <div role="alert" className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">{backlogExportError}</div>}
       {loadError && (
         <div role="alert" className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-lg text-sm">
           {loadError}
